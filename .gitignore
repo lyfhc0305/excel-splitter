@@ -1,6 +1,7 @@
 # Generated build artifacts
 build/
 dist/
+/target/
 
 # Local input and generated output files
 data/
