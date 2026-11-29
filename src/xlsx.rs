@@ -221,6 +221,10 @@ impl Book {
 
     pub fn cell_value(&self, sheet: &Sheet, row: u32, col: u32) -> ExcelValue {
         let (row, col) = sheet.resolve_merge(row, col);
+        self.raw_cell_value(sheet, row, col)
+    }
+
+    pub fn raw_cell_value(&self, sheet: &Sheet, row: u32, col: u32) -> ExcelValue {
         let Some(cell) = sheet.cells.get(&(row, col)) else {
             return ExcelValue::Empty;
         };
@@ -313,6 +317,14 @@ impl Book {
 }
 
 impl Sheet {
+    pub fn merges(&self) -> &[(u32, u32, u32, u32)] {
+        &self.merges
+    }
+
+    pub fn cell_style(&self, row: u32, col: u32) -> Option<u32> {
+        self.cells.get(&(row, col)).and_then(|cell| cell.style)
+    }
+
     pub fn resolve_merge(&self, row: u32, col: u32) -> (u32, u32) {
         if let Some(&anchor) = self.merge_slave_anchor.get(&(row, col)) {
             return anchor;
@@ -325,7 +337,7 @@ impl Sheet {
         (row, col)
     }
 
-    fn is_merge_slave(&self, row: u32, col: u32) -> bool {
+    pub(crate) fn is_merge_slave(&self, row: u32, col: u32) -> bool {
         if self.merge_slave_anchor.contains_key(&(row, col)) {
             return true;
         }

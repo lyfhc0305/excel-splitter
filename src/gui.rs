@@ -5,7 +5,7 @@ use crate::names::{
     plan_file_names, plan_sheet_titles, safe_file_name, unique_name, validate_name_template,
     DEFAULT_NAME_TEMPLATE,
 };
-use crate::preview::{preview_sheet, Preview};
+use crate::preview::{detect_header_rows, preview_sheet, Preview};
 use crate::refs::column_letter;
 use crate::settings::{load_settings, save_settings, settings_path, Settings};
 use crate::split::{load_for_split, reserved_names, split_book, SplitRequest};
@@ -53,6 +53,10 @@ enum Job {
         force: bool,
         generation: u64,
     },
+    DetectHeader {
+        generation: u64,
+        sheet: String,
+    },
     Preview {
         generation: u64,
         sheet: String,
@@ -74,6 +78,13 @@ enum Outcome {
         sheets: Vec<String>,
         rows: u32,
         cols: u32,
+        detected_header_rows: u32,
+    },
+    DetectedHeader {
+        generation: u64,
+        rows: u32,
+        cols: u32,
+        header_rows: u32,
     },
     Preview {
         generation: u64,
@@ -188,6 +199,7 @@ struct App {
     generation: u64,
     preview_at: Option<Instant>,
     sheet_dims: Option<(u32, u32)>,
+    auto_header_note: Option<String>,
 }
 
 impl App {
@@ -246,6 +258,7 @@ impl App {
             generation: 0,
             preview_at: None,
             sheet_dims: None,
+            auto_header_note: None,
         }
     }
 
@@ -311,6 +324,7 @@ impl App {
         self.preview_col_widths.clear();
         self.preview_scroll_x = 0.0;
         self.sheet_dims = None;
+        self.auto_header_note = None;
         self.plan_dirty = true;
         self.generation += 1;
         self.busy = true;
@@ -362,6 +376,37 @@ impl App {
                 ModalTone::Info,
             ));
         }
+    }
+
+    fn request_detect_header(&mut self) {
+        if self.input.is_empty() || self.sheet.is_empty() || self.splitting {
+            return;
+        }
+        self.preview_at = None;
+        self.generation += 1;
+        self.busy = true;
+        self.set_status("正在自动识别表头行数……", StatusTone::Busy);
+        let _ = self.job_tx.send(Job::DetectHeader {
+            generation: self.generation,
+            sheet: self.sheet.clone(),
+        });
+    }
+
+    fn apply_detected_header(&mut self, rows: u32, cols: u32, detected: u32) {
+        self.header_rows = detected.to_string();
+        let footer = self.footer_rows.trim().parse::<u32>().unwrap_or(0);
+        if rows > 0 && detected.saturating_add(footer) >= rows {
+            self.footer_rows = "0".into();
+        }
+        let key = self.key_column.trim().parse::<u32>().unwrap_or(1);
+        if cols > 0 && (key == 0 || key > cols) {
+            self.key_column = "1".into();
+        }
+        self.auto_header_note = Some(if detected == 0 {
+            "已自动识别：首行即为数据（表头 0 行，可手动调整）".into()
+        } else {
+            format!("已自动识别表头：前 {detected} 行（可手动调整）")
+        });
     }
 
     fn queue_preview(&mut self) {
@@ -610,13 +655,39 @@ impl App {
                     sheets,
                     rows,
                     cols,
+                    detected_header_rows,
                 } if generation == self.generation => {
                     self.busy = false;
                     self.sheets = sheets;
-                    if !self.sheets.iter().any(|name| name == &self.sheet) {
+                    let picked_first = !self.sheets.iter().any(|name| name == &self.sheet);
+                    if picked_first {
                         self.sheet = self.sheets.first().cloned().unwrap_or_default();
                     }
                     self.sheet_dims = Some((rows, cols));
+                    if !self.mode_row {
+                        if picked_first
+                            || self.sheet == self.sheets.first().cloned().unwrap_or_default()
+                        {
+                            self.apply_detected_header(rows, cols, detected_header_rows);
+                            self.send_preview();
+                        } else {
+                            self.request_detect_header();
+                        }
+                    } else {
+                        self.send_preview();
+                    }
+                }
+                Outcome::DetectedHeader {
+                    generation,
+                    rows,
+                    cols,
+                    header_rows,
+                } if generation == self.generation => {
+                    self.busy = false;
+                    self.sheet_dims = Some((rows, cols));
+                    if !self.mode_row {
+                        self.apply_detected_header(rows, cols, header_rows);
+                    }
                     self.send_preview();
                 }
                 Outcome::Preview {
@@ -1107,7 +1178,12 @@ impl App {
                 if before != self.sheet {
                     self.excluded.clear();
                     self.group_filter.clear();
-                    self.queue_preview();
+                    self.auto_header_note = None;
+                    if !self.mode_row {
+                        self.request_detect_header();
+                    } else {
+                        self.queue_preview();
+                    }
                 }
             });
 
@@ -1124,13 +1200,30 @@ impl App {
     fn card_rules(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 9.0;
-            ui.label(RichText::new("拆分规则").font(bold(14.5)).color(PAL.text));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("拆分规则").font(bold(14.5)).color(PAL.text));
+                if !self.mode_row {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_detect = !self.input.trim().is_empty() && !self.sheet.is_empty();
+                        if quiet_button(ui, "自动识别表头", can_detect)
+                            .on_hover_text("根据合并标题、多行表头和数据起始行自动推算表头行数")
+                            .clicked()
+                        {
+                            self.request_detect_header();
+                        }
+                    });
+                }
+            });
 
             if segmented_toggle(ui, "split-mode", &mut self.mode_row, "按列拆行", "按行拆列")
             {
                 self.excluded.clear();
                 self.group_filter.clear();
-                self.queue_preview();
+                if !self.mode_row && !self.input.trim().is_empty() && !self.sheet.is_empty() {
+                    self.request_detect_header();
+                } else {
+                    self.queue_preview();
+                }
             }
 
             ui.label(
@@ -1220,10 +1313,11 @@ impl App {
                     );
                 });
             } else {
+                let mut header_edited = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     ui.allocate_ui(vec2(half_w, 52.0), |ui| {
-                        changed |= stepper_field(
+                        header_edited = stepper_field(
                             ui,
                             "header-rows",
                             "表头行数",
@@ -1231,6 +1325,7 @@ impl App {
                             0,
                             "每个输出文件顶部都会保留的固定行，如标题、列名。可为 0。",
                         );
+                        changed |= header_edited;
                     });
                     ui.allocate_ui(vec2(half_w, 52.0), |ui| {
                         changed |= stepper_field(
@@ -1243,6 +1338,16 @@ impl App {
                         );
                     });
                 });
+                if header_edited {
+                    self.auto_header_note = None;
+                }
+                if let Some(note) = &self.auto_header_note {
+                    ui.label(
+                        RichText::new(format!("✓ {note}"))
+                            .font(body(11.5))
+                            .color(PAL.accent),
+                    );
+                }
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
@@ -1728,6 +1833,30 @@ impl App {
                             .map(|h| self.mode_row && h.ends_with("（固定）"))
                             .collect();
 
+                        // Map every (row_idx, col_idx) inside a visible merge to its index in preview.merges
+                        let mut merge_of: HashMap<(usize, usize), usize> = HashMap::new();
+                        for (m_idx, m) in preview.merges.iter().enumerate() {
+                            for ri in m.row_start..=m.row_end {
+                                for ci in m.col_start..=m.col_end {
+                                    merge_of.insert((ri, ci), m_idx);
+                                }
+                            }
+                        }
+
+                        // Cumulative column offsets (relative to table left + row_no_w)
+                        let mut col_offsets: Vec<f32> = Vec::with_capacity(col_widths.len() + 1);
+                        let mut acc_x = 0.0_f32;
+                        col_offsets.push(0.0);
+                        for &cw in &col_widths {
+                            acc_x += cw;
+                            col_offsets.push(acc_x);
+                        }
+
+                        let mut row_rects: Vec<Rect> =
+                            Vec::with_capacity(preview.preview_rows.len());
+                        let mut hovered_cell: Option<(usize, usize)> = None;
+                        let pointer_pos = ui.ctx().pointer_hover_pos();
+
                         for (row_idx, row) in preview.preview_rows.iter().enumerate() {
                             let (row_rect, row_resp) = ui.allocate_exact_size(
                                 vec2(total_w, row_h),
@@ -1737,6 +1866,7 @@ impl App {
                                     Sense::hover()
                                 },
                             );
+                            row_rects.push(row_rect);
 
                             if ui.is_rect_visible(row_rect) {
                                 let painter = ui.painter();
@@ -1821,7 +1951,7 @@ impl App {
                                     Stroke::new(1.0_f32, PAL.separator),
                                 );
 
-                                // Data cells
+                                // Non-merged data cells
                                 let mut cx = num_rect.right();
                                 for (col_idx, value) in row.values.iter().enumerate() {
                                     let cw = col_widths.get(col_idx).copied().unwrap_or(120.0);
@@ -1830,6 +1960,10 @@ impl App {
                                         vec2(cw, row_h),
                                     );
                                     cx += cw;
+
+                                    if merge_of.contains_key(&(row_idx, col_idx)) {
+                                        continue;
+                                    }
 
                                     let is_key_col =
                                         !self.mode_row && preview.key_position == Some(col_idx);
@@ -1890,17 +2024,13 @@ impl App {
                             // Row interactions (left-click in row mode, right-click context menu, truncated cell tooltip)
                             if enabled {
                                 if row_resp.hovered() {
-                                    if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                                    if let Some(pos) = pointer_pos {
                                         let mut hx = row_rect.left() + row_no_w;
-                                        for (col_idx, value) in row.values.iter().enumerate() {
+                                        for col_idx in 0..row.values.len() {
                                             let cw =
                                                 col_widths.get(col_idx).copied().unwrap_or(120.0);
                                             if pos.x >= hx && pos.x < hx + cw {
-                                                if !value.is_empty()
-                                                    && estimate_text_px(value) > cw - 14.0
-                                                {
-                                                    row_resp.clone().on_hover_text(value);
-                                                }
+                                                hovered_cell = Some((row_idx, col_idx));
                                                 break;
                                             }
                                             hx += cw;
@@ -1925,6 +2055,7 @@ impl App {
                                                 .clicked()
                                             {
                                                 self.header_rows = number.to_string();
+                                                self.auto_header_note = None;
                                                 self.queue_preview();
                                                 ui.close_menu();
                                             }
@@ -1942,6 +2073,7 @@ impl App {
                                             if ui.button("清除表头（设为 0 行）").clicked()
                                             {
                                                 self.header_rows = "0".into();
+                                                self.auto_header_note = None;
                                                 self.queue_preview();
                                                 ui.close_menu();
                                             }
@@ -1961,6 +2093,125 @@ impl App {
                                         }
                                     });
                                 }
+                            }
+                        }
+
+                        // Paint true merged cells cleanly on top (single unified cell, no duplicate text or internal gridlines)
+                        if let Some(first_rect) = row_rects.first() {
+                            let base_x = first_rect.left() + row_no_w;
+                            let painter = ui.painter();
+                            for m in &preview.merges {
+                                let (Some(&top_rect), Some(&bot_rect)) =
+                                    (row_rects.get(m.row_start), row_rects.get(m.row_end))
+                                else {
+                                    continue;
+                                };
+                                let (Some(&x0), Some(&x1)) =
+                                    (col_offsets.get(m.col_start), col_offsets.get(m.col_end + 1))
+                                else {
+                                    continue;
+                                };
+                                let merge_rect = Rect::from_min_max(
+                                    pos2(base_x + x0, top_rect.top()),
+                                    pos2(base_x + x1, bot_rect.bottom()),
+                                );
+                                if !ui.is_rect_visible(merge_rect) {
+                                    continue;
+                                }
+                                let kind = preview
+                                    .preview_rows
+                                    .get(m.row_start)
+                                    .map(|r| r.kind)
+                                    .unwrap_or("data");
+                                let is_single_key_col = !self.mode_row
+                                    && m.col_start == m.col_end
+                                    && preview.key_position == Some(m.col_start);
+                                let is_single_fixed_col = self.mode_row
+                                    && m.col_start == m.col_end
+                                    && fixed_flags.get(m.col_start).copied().unwrap_or(false);
+
+                                let fill = match kind {
+                                    "header" => PAL.row_header,
+                                    "footer" => PAL.row_footer,
+                                    "keyrow" => PAL.row_key,
+                                    _ if is_single_key_col => PAL.accent_soft,
+                                    _ if is_single_fixed_col => PAL.col_fixed,
+                                    _ => PAL.surface,
+                                };
+                                painter.rect_filled(merge_rect, 0, fill);
+                                painter.rect_stroke(
+                                    merge_rect,
+                                    0,
+                                    Stroke::new(1.0_f32, PAL.separator),
+                                    StrokeKind::Inside,
+                                );
+
+                                if !m.text.is_empty() {
+                                    let fg = if is_single_key_col && kind == "data" {
+                                        PAL.col_key_text
+                                    } else if kind == "keyrow" {
+                                        PAL.row_key_text
+                                    } else {
+                                        PAL.text
+                                    };
+                                    let is_title_banner = kind == "header"
+                                        && m.row_start == 0
+                                        && m.col_end >= m.col_start + 2;
+                                    let cell_font = if is_title_banner {
+                                        bold(13.5)
+                                    } else if kind == "header" || kind == "keyrow" {
+                                        bold(12.5)
+                                    } else {
+                                        body(12.5)
+                                    };
+                                    let max_w = (merge_rect.width() - 16.0).max(12.0);
+                                    let g = truncated_galley(ui, &m.text, cell_font, fg, max_w);
+                                    let center_h = m.col_end > m.col_start || kind == "header";
+                                    let text_x = if center_h {
+                                        (merge_rect.center().x - g.size().x / 2.0)
+                                            .max(merge_rect.left() + 8.0)
+                                    } else {
+                                        merge_rect.left() + 8.0
+                                    };
+                                    let text_y = merge_rect.center().y - g.size().y / 2.0;
+                                    painter.galley(pos2(text_x, text_y), g, fg);
+                                }
+                            }
+                        }
+
+                        // Hover tooltip for truncated cells (both regular and merged)
+                        if let Some((ri, ci)) = hovered_cell {
+                            let tooltip = if let Some(&m_idx) = merge_of.get(&(ri, ci)) {
+                                let m = &preview.merges[m_idx];
+                                let span_w = col_offsets
+                                    .get(m.col_end + 1)
+                                    .zip(col_offsets.get(m.col_start))
+                                    .map(|(x1, x0)| x1 - x0)
+                                    .unwrap_or(120.0);
+                                (!m.text.is_empty() && estimate_text_px(&m.text) > span_w - 16.0)
+                                    .then_some(m.text.as_str())
+                            } else {
+                                let cw = col_widths.get(ci).copied().unwrap_or(120.0);
+                                preview
+                                    .preview_rows
+                                    .get(ri)
+                                    .and_then(|r| r.values.get(ci))
+                                    .filter(|v| !v.is_empty() && estimate_text_px(v) > cw - 14.0)
+                                    .map(String::as_str)
+                            };
+                            if let Some(full_text) = tooltip {
+                                egui::show_tooltip_at_pointer(
+                                    ui.ctx(),
+                                    ui.layer_id(),
+                                    Id::new("preview-cell-tooltip"),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(full_text)
+                                                .font(body(12.5))
+                                                .color(PAL.text),
+                                        );
+                                    },
+                                );
                             }
                         }
                     });
@@ -2681,15 +2932,46 @@ fn estimate_col_widths(preview: &Preview) -> Vec<f32> {
         .iter()
         .map(|h| (estimate_text_px(h) + 22.0).clamp(92.0, 190.0))
         .collect();
-    for row in &preview.preview_rows {
+    // Skip horizontally merged cells when measuring single columns so wide banner titles don't bloat col A.
+    let mut hmerged_anchors: HashSet<(usize, usize)> = HashSet::new();
+    for m in &preview.merges {
+        if m.col_end > m.col_start {
+            for ri in m.row_start..=m.row_end {
+                for ci in m.col_start..=m.col_end {
+                    hmerged_anchors.insert((ri, ci));
+                }
+            }
+        }
+    }
+    for (ri, row) in preview.preview_rows.iter().enumerate() {
         if row.kind == "gap" {
             continue;
         }
-        for (i, val) in row.values.iter().enumerate() {
-            if let Some(w) = widths.get_mut(i) {
+        for (ci, val) in row.values.iter().enumerate() {
+            if hmerged_anchors.contains(&(ri, ci)) {
+                continue;
+            }
+            if let Some(w) = widths.get_mut(ci) {
                 let est = (estimate_text_px(val) + 20.0).clamp(92.0, 190.0);
                 if est > *w {
                     *w = est;
+                }
+            }
+        }
+    }
+    for m in &preview.merges {
+        if m.col_end > m.col_start && !m.text.is_empty() {
+            let span = (m.col_end - m.col_start + 1) as f32;
+            let needed = (estimate_text_px(&m.text) + 24.0).min(span * 190.0);
+            let current: f32 = (m.col_start..=m.col_end)
+                .filter_map(|ci| widths.get(ci))
+                .sum();
+            if needed > current {
+                let extra = (needed - current) / span;
+                for ci in m.col_start..=m.col_end {
+                    if let Some(w) = widths.get_mut(ci) {
+                        *w = (*w + extra).min(190.0);
+                    }
                 }
             }
         }
@@ -2713,14 +2995,15 @@ fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot)
                 Ok(book) => {
                     cached_path = Some(path);
                     let sheet = book.sheet(None);
-                    let (rows, cols) = sheet
-                        .map(|item| (item.max_row, item.max_col))
-                        .unwrap_or((0, 0));
+                    let (rows, cols, detected_header_rows) = sheet
+                        .map(|item| (item.max_row, item.max_col, detect_header_rows(&book, item)))
+                        .unwrap_or((0, 0, 1));
                     let _ = results.send(Outcome::Loaded {
                         generation,
                         sheets: book.sheet_names(),
                         rows,
                         cols,
+                        detected_header_rows,
                     });
                 }
                 Err(message) => {
@@ -2730,6 +3013,40 @@ fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot)
                     });
                 }
             },
+            Job::DetectHeader { generation, sheet } => {
+                let Some(path) = cached_path.clone() else {
+                    let _ = results.send(Outcome::Failed {
+                        generation,
+                        message: "请先选择文件。".into(),
+                    });
+                    continue;
+                };
+                match cache.get(&path, false) {
+                    Ok(book) => match book.sheet(Some(&sheet)) {
+                        Ok(found) => {
+                            let header_rows = detect_header_rows(&book, found);
+                            let _ = results.send(Outcome::DetectedHeader {
+                                generation,
+                                rows: found.max_row,
+                                cols: found.max_col,
+                                header_rows,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = results.send(Outcome::Failed {
+                                generation,
+                                message: err.to_string(),
+                            });
+                        }
+                    },
+                    Err(message) => {
+                        let _ = results.send(Outcome::Failed {
+                            generation,
+                            message,
+                        });
+                    }
+                }
+            }
             Job::Preview {
                 generation,
                 sheet,
