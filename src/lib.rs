@@ -16,5 +16,6 @@ pub mod preview;
 pub mod refs;
 pub mod settings;
 pub mod split;
+pub(crate) mod ui_theme;
 pub mod xlsx;
 pub mod xmlutil;
