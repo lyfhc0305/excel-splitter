@@ -133,7 +133,12 @@ pub fn select_groups(groups: &Groups, names: Option<&[String]>) -> Result<Groups
         .filter(|name| !have.contains(name))
         .collect();
     if !missing.is_empty() {
-        let shown = missing.iter().take(5).copied().collect::<Vec<_>>().join("、");
+        let shown = missing
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("、");
         let more = if missing.len() > 5 { "等" } else { "" };
         return Err(Error::msg(format!(
             "找不到拆分对象：{shown}{more}。请先预览确认关键字。"

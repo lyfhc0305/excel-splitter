@@ -26,7 +26,10 @@ pub struct Args {
 
 pub fn run(argv: &[String]) -> Result<()> {
     let args = parse_args(argv)?;
-    let input = args.input.clone().ok_or_else(|| Error::usage("命令行运行必须提供 --input。"))?;
+    let input = args
+        .input
+        .clone()
+        .ok_or_else(|| Error::usage("命令行运行必须提供 --input。"))?;
     let by_columns = args.mode == "row";
     let (leading, key, trailing) = if by_columns {
         (
@@ -41,18 +44,37 @@ pub fn run(argv: &[String]) -> Result<()> {
             args.footer_rows,
         )
     };
-    if leading < 0 || key < 0 || trailing < 0 {
-        return Err(Error::msg("固定行列数和关键行列序号必须是整数。"));
+    if leading < 0 || trailing < 0 {
+        let labels = crate::group::axis_labels(by_columns);
+        return Err(Error::msg(format!(
+            "{}和{}不能为负数。",
+            labels.leading, labels.trailing
+        )));
     }
+    if key < 1 {
+        let labels = crate::group::axis_labels(by_columns);
+        return Err(Error::msg(format!("{}必须大于 0。", labels.key)));
+    }
+    let (Ok(leading), Ok(key), Ok(trailing)) = (
+        u32::try_from(leading),
+        u32::try_from(key),
+        u32::try_from(trailing),
+    ) else {
+        return Err(Error::msg("固定行列数或关键行列序号超出有效范围。"));
+    };
     let request = SplitRequest {
         input: input.clone(),
         sheet: args.sheet.clone(),
         by_columns,
-        leading: leading as u32,
-        key: key as u32,
-        trailing: trailing as u32,
+        leading,
+        key,
+        trailing,
         output_dir: args.output_dir.clone(),
-        groups: if args.groups.is_empty() { None } else { Some(args.groups.clone()) },
+        groups: if args.groups.is_empty() {
+            None
+        } else {
+            Some(args.groups.clone())
+        },
         name_template: args.name_template.clone(),
         single_workbook: args.single_workbook,
     };
@@ -79,7 +101,10 @@ pub fn run(argv: &[String]) -> Result<()> {
             output.sheet_titles.len()
         );
     } else {
-        println!("拆分完成，共生成 {} 个文件：\n{summary}", output.files.len());
+        println!(
+            "拆分完成，共生成 {} 个文件：\n{summary}",
+            output.files.len()
+        );
     }
     for warning in &output.warnings {
         eprintln!("公式提示：{warning}");
@@ -92,10 +117,6 @@ fn required(value: Option<i64>, flag: &str) -> Result<i64> {
 }
 
 pub fn parse_args(argv: &[String]) -> Result<Args> {
-    if argv.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print_help();
-        std::process::exit(0);
-    }
     let mut args = Args {
         input: None,
         sheet: None,
@@ -114,71 +135,89 @@ pub fn parse_args(argv: &[String]) -> Result<Args> {
     };
     let mut index = 0;
     while index < argv.len() {
-        let arg = &argv[index];
-        let value = || -> Result<String> {
-            argv.get(index + 1)
-                .cloned()
-                .filter(|item| !item.starts_with("--"))
-                .ok_or_else(|| Error::usage(format!("参数 {arg} 需要一个值。")))
+        let raw = &argv[index];
+        let (flag, inline_value) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw.as_str(), None),
         };
-        match arg.as_str() {
+        let take_value = |index: &mut usize| -> Result<String> {
+            if let Some(val) = inline_value {
+                *index += 1;
+                return Ok(val.to_string());
+            }
+            let Some(next) = argv.get(*index + 1) else {
+                return Err(Error::usage(format!("参数 {flag} 需要一个值。")));
+            };
+            *index += 2;
+            Ok(next.clone())
+        };
+        match flag {
+            "-h" | "--help" => {
+                if inline_value.is_some() {
+                    return Err(Error::usage(format!("无法识别的参数：{raw}")));
+                }
+                print_help();
+                std::process::exit(0);
+            }
             "--input" => {
-                args.input = Some(PathBuf::from(value()?));
-                index += 2;
+                args.input = Some(PathBuf::from(take_value(&mut index)?));
             }
             "--sheet" => {
-                args.sheet = Some(value()?);
-                index += 2;
+                args.sheet = Some(take_value(&mut index)?);
             }
             "--mode" => {
-                let mode = value()?;
+                let mode = take_value(&mut index)?;
                 if mode != "column" && mode != "row" {
-                    return Err(Error::usage("参数 --mode 只能是 column 或 row。".to_string()));
+                    return Err(Error::usage(
+                        "参数 --mode 只能是 column 或 row。".to_string(),
+                    ));
                 }
                 args.mode = mode;
-                index += 2;
             }
             "--header-rows" => {
-                args.header_rows = Some(parse_int(&value()?, "--header-rows")?);
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.header_rows = Some(parse_int(&v, "--header-rows")?);
             }
             "--footer-rows" => {
-                args.footer_rows = parse_int(&value()?, "--footer-rows")?;
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.footer_rows = parse_int(&v, "--footer-rows")?;
             }
             "--key-column" => {
-                args.key_column = Some(parse_int(&value()?, "--key-column")?);
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.key_column = Some(parse_int(&v, "--key-column")?);
             }
             "--header-cols" => {
-                args.header_cols = Some(parse_int(&value()?, "--header-cols")?);
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.header_cols = Some(parse_int(&v, "--header-cols")?);
             }
             "--footer-cols" => {
-                args.footer_cols = parse_int(&value()?, "--footer-cols")?;
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.footer_cols = parse_int(&v, "--footer-cols")?;
             }
             "--key-row" => {
-                args.key_row = Some(parse_int(&value()?, "--key-row")?);
-                index += 2;
+                let v = take_value(&mut index)?;
+                args.key_row = Some(parse_int(&v, "--key-row")?);
             }
             "--output-dir" => {
-                args.output_dir = Some(PathBuf::from(value()?));
-                index += 2;
+                args.output_dir = Some(PathBuf::from(take_value(&mut index)?));
             }
             "--group" => {
-                args.groups.push(value()?);
-                index += 2;
+                args.groups.push(take_value(&mut index)?);
             }
             "--name-template" => {
-                args.name_template = Some(value()?);
-                index += 2;
+                args.name_template = Some(take_value(&mut index)?);
             }
             "--single-workbook" => {
+                if inline_value.is_some() {
+                    return Err(Error::usage(format!("参数 {flag} 不接受值。")));
+                }
                 args.single_workbook = true;
                 index += 1;
             }
             "--list-groups" => {
+                if inline_value.is_some() {
+                    return Err(Error::usage(format!("参数 {flag} 不接受值。")));
+                }
                 args.list_groups = true;
                 index += 1;
             }
@@ -187,7 +226,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args> {
     }
     if args.name_template.is_some() && args.single_workbook {
         return Err(Error::usage(
-            "--name-template 只用于每个拆分对象一个文件的输出，不能与 --single-workbook 同时使用。".to_string(),
+            "--name-template 只用于每个拆分对象一个文件的输出，不能与 --single-workbook 同时使用。"
+                .to_string(),
         ));
     }
     if let Some(template) = &args.name_template {
@@ -273,5 +313,54 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("未知占位符"));
+    }
+
+    #[test]
+    fn supports_equals_syntax_and_dash_values_without_hijacking_help() {
+        let parsed = parse_args(&[
+            "--input=report.xlsx".into(),
+            "--sheet".into(),
+            "--help".into(),
+            "--header-rows=2".into(),
+            "--footer-rows=1".into(),
+            "--key-column=3".into(),
+            "--group".into(),
+            "-h".into(),
+            "--group".into(),
+            "--special".into(),
+            "--group=--inline".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.input, Some(PathBuf::from("report.xlsx")));
+        assert_eq!(parsed.sheet.as_deref(), Some("--help"));
+        assert_eq!(parsed.header_rows, Some(2));
+        assert_eq!(parsed.footer_rows, 1);
+        assert_eq!(parsed.key_column, Some(3));
+        assert_eq!(parsed.groups, vec!["-h", "--special", "--inline"]);
+    }
+
+    #[test]
+    fn validates_negative_and_u32_overflow() {
+        let err = run(&[
+            "--input=x.xlsx".into(),
+            "--header-rows=-1".into(),
+            "--key-column=1".into(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("不能为负数"));
+        let err = run(&[
+            "--input=x.xlsx".into(),
+            "--header-rows=1".into(),
+            "--key-column=0".into(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("必须大于 0"));
+        let err = run(&[
+            "--input=x.xlsx".into(),
+            "--header-rows=5000000000".into(),
+            "--key-column=1".into(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("超出有效范围"));
     }
 }

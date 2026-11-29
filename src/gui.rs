@@ -1,13 +1,16 @@
 //! Chinese desktop interface. Reading, preview and splitting run on a worker thread so the
 //! window stays responsive. Choices are stored in the same settings file as the Python tool.
 
-use eframe::egui;
-use crate::names::{plan_file_names, plan_sheet_titles, safe_file_name, unique_name, validate_name_template, DEFAULT_NAME_TEMPLATE};
+use crate::names::{
+    plan_file_names, plan_sheet_titles, safe_file_name, unique_name, validate_name_template,
+    DEFAULT_NAME_TEMPLATE,
+};
 use crate::preview::{preview_sheet, Preview};
 use crate::refs::column_letter;
 use crate::settings::{load_settings, save_settings, settings_path, Settings};
 use crate::split::{load_for_split, reserved_names, split_book, SplitRequest};
 use crate::xlsx::Book;
+use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +23,11 @@ const FONT: &[u8] = include_bytes!("../assets/fonts/DroidSansFallbackFull.ttf");
 type ProgressSlot = Arc<std::sync::Mutex<Option<(u32, u32, Option<String>)>>>;
 
 enum Job {
-    Load { path: PathBuf, force: bool, generation: u64 },
+    Load {
+        path: PathBuf,
+        force: bool,
+        generation: u64,
+    },
     Preview {
         generation: u64,
         sheet: String,
@@ -43,29 +50,47 @@ enum Outcome {
         rows: u32,
         cols: u32,
     },
-    Preview { generation: u64, preview: Preview },
-    Split { generation: u64, files: Vec<PathBuf>, warnings: Vec<String>, titles: Vec<String> },
-    Failed { generation: u64, message: String },
+    Preview {
+        generation: u64,
+        preview: Preview,
+    },
+    Split {
+        generation: u64,
+        files: Vec<PathBuf>,
+        warnings: Vec<String>,
+        titles: Vec<String>,
+    },
+    Failed {
+        generation: u64,
+        message: String,
+    },
 }
 
 struct Cache {
     key: Option<(PathBuf, u128, u64)>,
-    book: Option<Book>,
+    book: Option<Arc<Book>>,
 }
 
 impl Cache {
-    fn get(&mut self, path: &Path, force: bool) -> Result<Book, String> {
-        let meta = path.metadata().map_err(|_| format!("找不到输入文件：{}", path.display()))?;
-        let modified = meta.modified().ok().and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    fn get(&mut self, path: &Path, force: bool) -> Result<Arc<Book>, String> {
+        let meta = path
+            .metadata()
+            .map_err(|_| format!("找不到输入文件：{}", path.display()))?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let key = (path.to_path_buf(), modified, meta.len());
         if !force && self.key.as_ref() == Some(&key) {
             if let Some(book) = &self.book {
-                return Ok(book.clone());
+                return Ok(Arc::clone(book));
             }
         }
-        let book = load_for_split(path).map_err(|err| err.to_string())?;
+        let book = Arc::new(load_for_split(path).map_err(|err| err.to_string())?);
         self.key = Some(key);
-        self.book = Some(book.clone());
+        self.book = Some(Arc::clone(&book));
         Ok(book)
     }
 }
@@ -90,9 +115,16 @@ pub fn run() -> eframe::Result<()> {
 
 fn install_font(cc: &eframe::CreationContext) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("cjk".to_owned(), std::sync::Arc::new(egui::FontData::from_static(FONT)));
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT)),
+    );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("cjk".to_owned());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("cjk".to_owned());
     }
     cc.egui_ctx.set_fonts(fonts);
     let mut style = (*cc.egui_ctx.style()).clone();
@@ -103,7 +135,9 @@ fn install_font(cc: &eframe::CreationContext) {
         (egui::TextStyle::Small, 13.0),
         (egui::TextStyle::Monospace, 14.0),
     ] {
-        style.text_styles.insert(text, egui::FontId::proportional(size));
+        style
+            .text_styles
+            .insert(text, egui::FontId::proportional(size));
     }
     cc.egui_ctx.set_style(style);
 }
@@ -130,6 +164,8 @@ struct App {
     status: String,
     busy: bool,
     splitting: bool,
+    split_generation: Option<u64>,
+    plan_dirty: bool,
     cancel: Arc<AtomicBool>,
     progress: ProgressSlot,
     dialog: Option<(String, String)>,
@@ -170,13 +206,19 @@ impl App {
             footer_cols: settings.footer_cols,
             key_row: settings.key_row,
             single: settings.output_mode == "workbook",
-            template: if settings.name_template.is_empty() { DEFAULT_NAME_TEMPLATE.into() } else { settings.name_template },
+            template: if settings.name_template.is_empty() {
+                DEFAULT_NAME_TEMPLATE.into()
+            } else {
+                settings.name_template
+            },
             last_dir: settings.last_dir,
             preview: None,
             excluded: HashSet::new(),
             status: "先选择 Excel 文件，界面会自动读取工作表并生成预览。".into(),
             busy: false,
             splitting: false,
+            split_generation: None,
+            plan_dirty: false,
             cancel: Arc::new(AtomicBool::new(false)),
             progress,
             dialog: None,
@@ -198,14 +240,22 @@ impl App {
         save_settings(
             &self.settings_path,
             &Settings {
-                mode: if self.mode_row { "row".into() } else { "column".into() },
+                mode: if self.mode_row {
+                    "row".into()
+                } else {
+                    "column".into()
+                },
                 header_rows: self.header_rows.clone(),
                 footer_rows: self.footer_rows.clone(),
                 key_column: self.key_column.clone(),
                 header_cols: self.header_cols.clone(),
                 footer_cols: self.footer_cols.clone(),
                 key_row: self.key_row.clone(),
-                output_mode: if self.single { "workbook".into() } else { "files".into() },
+                output_mode: if self.single {
+                    "workbook".into()
+                } else {
+                    "files".into()
+                },
                 name_template: self.template.clone(),
                 last_dir: self.last_dir.clone(),
             },
@@ -213,10 +263,9 @@ impl App {
     }
 
     fn choose_input(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("选择待拆分的 Excel 文件").add_filter(
-            "Excel 文件",
-            &["xlsx", "xlsm", "xltx", "xltm", "xls", "et"],
-        );
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("选择待拆分的 Excel 文件")
+            .add_filter("Excel 文件", &["xlsx", "xlsm", "xltx", "xltm", "xls", "et"]);
         if !self.last_dir.is_empty() {
             dialog = dialog.set_directory(&self.last_dir);
         }
@@ -226,7 +275,10 @@ impl App {
     }
 
     fn set_input(&mut self, path: PathBuf) {
-        self.last_dir = path.parent().map(|dir| dir.display().to_string()).unwrap_or_default();
+        self.last_dir = path
+            .parent()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
         if self.output_auto || self.output.trim().is_empty() {
             let auto = path.parent().unwrap_or(Path::new(".")).join("split_output");
             self.output = auto.display().to_string();
@@ -235,6 +287,7 @@ impl App {
         self.input = path.display().to_string();
         self.excluded.clear();
         self.preview = None;
+        self.plan_dirty = true;
         self.generation += 1;
         self.busy = true;
         self.status = "正在读取文件……".into();
@@ -246,10 +299,19 @@ impl App {
     }
 
     fn choose_output(&mut self) {
-        let start = if self.output.trim().is_empty() { self.last_dir.clone() } else { self.output.clone() };
-        if let Some(path) = rfd::FileDialog::new().set_title("选择输出目录").set_directory(start).pick_folder() {
+        let start = if self.output.trim().is_empty() {
+            self.last_dir.clone()
+        } else {
+            self.output.clone()
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("选择输出目录")
+            .set_directory(start)
+            .pick_folder()
+        {
             self.output = path.display().to_string();
             self.output_auto = false;
+            self.plan_dirty = true;
         }
     }
 
@@ -286,7 +348,11 @@ impl App {
         } else {
             (&self.header_rows, &self.footer_rows, &self.key_column)
         };
-        Some((leading.trim().parse().ok()?, trailing.trim().parse().ok()?, key.trim().parse().ok()?))
+        Some((
+            leading.trim().parse().ok()?,
+            trailing.trim().parse().ok()?,
+            key.trim().parse().ok()?,
+        ))
     }
 
     fn selected_names(&self) -> Vec<String> {
@@ -311,14 +377,18 @@ impl App {
             return;
         };
         let selected = self.selected_names();
-        let stem = Path::new(&self.input).file_stem().and_then(|s| s.to_str()).unwrap_or("源文件名");
-        let reserved = reserved_names(Path::new(&self.output), Path::new(&self.input)).unwrap_or_else(|_| {
-            let mut names = HashSet::new();
-            if let Some(name) = Path::new(&self.input).file_name() {
-                names.insert(name.to_string_lossy().to_lowercase());
-            }
-            names
-        });
+        let stem = Path::new(&self.input)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("源文件名");
+        let reserved = reserved_names(Path::new(&self.output), Path::new(&self.input))
+            .unwrap_or_else(|_| {
+                let mut names = HashSet::new();
+                if let Some(name) = Path::new(&self.input).file_name() {
+                    names.insert(name.to_string_lossy().to_lowercase());
+                }
+                names
+            });
         if self.single {
             let safe = safe_file_name(stem, 80);
             let mut used = reserved.iter().cloned().collect::<HashSet<_>>();
@@ -331,15 +401,25 @@ impl App {
             self.planned.clear();
         } else {
             self.naming_error = None;
-            self.planned = plan_file_names(&self.template, stem, &preview.sheet_title, &selected, reserved.iter().cloned())
-                .unwrap_or_default()
-                .into_iter()
-                .zip(selected)
-                .map(|(file, name)| (name, file))
-                .collect();
+            self.planned = plan_file_names(
+                &self.template,
+                stem,
+                &preview.sheet_title,
+                &selected,
+                reserved.iter().cloned(),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .zip(selected)
+            .map(|(file, name)| (name, file))
+            .collect();
         }
         let count = self.selected_names().len();
-        self.plan_text = if self.preview.as_ref().is_some_and(|item| item.split_objects.is_empty()) {
+        self.plan_text = if self
+            .preview
+            .as_ref()
+            .is_some_and(|item| item.split_objects.is_empty())
+        {
             String::new()
         } else if count == 0 {
             "未选择拆分对象".into()
@@ -359,7 +439,10 @@ impl App {
             return;
         }
         let Some((leading, trailing, key)) = self.numbers() else {
-            self.dialog = Some(("参数错误".into(), "固定行列数和关键行列序号必须是整数。".into()));
+            self.dialog = Some((
+                "参数错误".into(),
+                "固定行列数和关键行列序号必须是整数。".into(),
+            ));
             return;
         };
         if !self.single {
@@ -373,7 +456,11 @@ impl App {
             self.dialog = Some(("未选择拆分对象".into(), "请至少勾选一个拆分对象。".into()));
             return;
         }
-        let groups = if self.excluded.is_empty() { None } else { Some(selected) };
+        let groups = if self.excluded.is_empty() {
+            None
+        } else {
+            Some(selected)
+        };
         self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
@@ -381,6 +468,7 @@ impl App {
         self.splitting = true;
         self.busy = true;
         self.generation += 1;
+        self.split_generation = Some(self.generation);
         self.status = "正在准备拆分……".into();
         let cancel = Arc::clone(&self.cancel);
         let _ = self.job_tx.send(Job::Split {
@@ -393,7 +481,8 @@ impl App {
                 leading,
                 key,
                 trailing,
-                output_dir: Some(PathBuf::from(self.output.trim())).filter(|path| !path.as_os_str().is_empty()),
+                output_dir: Some(PathBuf::from(self.output.trim()))
+                    .filter(|path| !path.as_os_str().is_empty()),
                 groups,
                 name_template: Some(self.template.clone()),
                 single_workbook: self.single,
@@ -431,7 +520,12 @@ impl App {
         }
         while let Ok(outcome) = self.result_rx.try_recv() {
             match outcome {
-                Outcome::Loaded { generation, sheets, rows, cols } if generation == self.generation => {
+                Outcome::Loaded {
+                    generation,
+                    sheets,
+                    rows,
+                    cols,
+                } if generation == self.generation => {
                     self.busy = false;
                     self.sheets = sheets;
                     if !self.sheets.iter().any(|name| name == &self.sheet) {
@@ -440,62 +534,122 @@ impl App {
                     self.loaded_info = format!("{} · {rows} 行 × {cols} 列", self.sheet);
                     self.send_preview();
                 }
-                Outcome::Preview { generation, preview } if generation == self.generation => {
+                Outcome::Preview {
+                    generation,
+                    preview,
+                } if generation == self.generation => {
                     self.busy = false;
-                    self.loaded_info = format!("{} · {} 行 × {} 列", preview.sheet_title, preview.max_row, preview.max_column);
-                    let names: HashSet<String> = preview.split_objects.iter().map(|(name, _)| name.clone()).collect();
+                    self.loaded_info = format!(
+                        "{} · {} 行 × {} 列",
+                        preview.sheet_title, preview.max_row, preview.max_column
+                    );
+                    let names: HashSet<String> = preview
+                        .split_objects
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect();
                     self.excluded.retain(|name| names.contains(name));
                     let blank = preview.blank_group.clone();
                     let unit = if self.mode_row { "列" } else { "行" };
-                    let blank_text = if blank.is_some() { "（含空白关键字分组）" } else { "" };
+                    let blank_text = if blank.is_some() {
+                        "（含空白关键字分组）"
+                    } else {
+                        ""
+                    };
                     self.status = format!(
                         "共 {} {unit}数据，分为 {} 组{blank_text}。预览只显示部分行列，拆分时处理整张工作表。",
                         preview.data_count,
                         preview.split_objects.len()
                     );
                     self.preview = Some(preview);
-                    self.refresh_plan();
+                    self.plan_dirty = true;
                 }
-                Outcome::Split { generation, files, warnings, titles } if generation == self.generation => {
-                    self.splitting = false;
-                    self.busy = false;
-                    self.remember();
-                    let parent = files.first().and_then(|path| path.parent()).map(Path::to_path_buf);
-                    let summary = if self.single {
-                        format!("已生成工作簿 {}（{} 个工作表）", files.first().and_then(|path| path.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), titles.len())
-                    } else {
-                        format!("已生成 {} 个文件", files.len())
-                    };
-                    if warnings.is_empty() {
-                        self.status = format!("{summary}。");
-                    } else {
-                        self.status = format!("{summary}，其中 {} 处含引用错误，请核对。", warnings.len());
+                Outcome::Split {
+                    generation,
+                    files,
+                    warnings,
+                    titles,
+                } => {
+                    if self.split_generation == Some(generation) || self.split_generation.is_none()
+                    {
+                        self.splitting = false;
+                        self.split_generation = None;
                     }
-                    let mut message = format!("{summary}。\n公式将在 Excel/WPS 打开时重算。");
-                    if !warnings.is_empty() {
-                        message.push_str("\n\n需要核对的公式：\n");
-                        message.push_str(&warnings.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+                    if generation == self.generation {
+                        self.busy = false;
+                        self.remember();
+                        self.plan_dirty = true;
+                        let parent = files
+                            .first()
+                            .and_then(|path| path.parent())
+                            .map(Path::to_path_buf);
+                        let summary = if self.single {
+                            format!(
+                                "已生成工作簿 {}（{} 个工作表）",
+                                files
+                                    .first()
+                                    .and_then(|path| path.file_name())
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                titles.len()
+                            )
+                        } else {
+                            format!("已生成 {} 个文件", files.len())
+                        };
+                        if warnings.is_empty() {
+                            self.status = format!("{summary}。");
+                        } else {
+                            self.status = format!(
+                                "{summary}，其中 {} 处含引用错误，请核对。",
+                                warnings.len()
+                            );
+                        }
+                        let mut message = format!("{summary}。\n公式将在 Excel/WPS 打开时重算。");
+                        if !warnings.is_empty() {
+                            message.push_str("\n\n需要核对的公式：\n");
+                            message.push_str(
+                                &warnings
+                                    .iter()
+                                    .take(8)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                        }
+                        self.dialog = Some(("拆分完成".into(), message));
+                        self.ask_open = parent;
                     }
-                    self.dialog = Some(("拆分完成".into(), message));
-                    self.ask_open = parent;
                 }
-                Outcome::Failed { generation, message } if generation == self.generation => {
-                    let was_split = self.splitting;
-                    self.splitting = false;
-                    self.busy = false;
-                    if message.contains("已取消") {
-                        self.status = message;
-                    } else if was_split {
-                        self.status = format!("拆分失败：{message}");
-                        self.dialog = Some(("拆分失败".into(), message));
-                    } else {
-                        self.status = format!("读取失败：{message}");
-                        self.preview = None;
-                        self.dialog = Some(("读取失败".into(), message));
+                Outcome::Failed {
+                    generation,
+                    message,
+                } => {
+                    let was_split = self.split_generation == Some(generation);
+                    if was_split {
+                        self.splitting = false;
+                        self.split_generation = None;
+                    }
+                    if generation == self.generation {
+                        self.busy = false;
+                        if message.contains("已取消") {
+                            self.status = message;
+                        } else if was_split {
+                            self.status = format!("拆分失败：{message}");
+                            self.dialog = Some(("拆分失败".into(), message));
+                        } else {
+                            self.status = format!("读取失败：{message}");
+                            self.preview = None;
+                            self.plan_dirty = true;
+                            self.dialog = Some(("读取失败".into(), message));
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if self.plan_dirty {
+            self.plan_dirty = false;
+            self.refresh_plan();
         }
         if self.splitting {
             if let Ok(slot) = self.progress.lock() {
@@ -516,8 +670,20 @@ impl eframe::App for App {
         self.shortcuts(ctx);
         egui::TopBottomPanel::top("header").show(ctx, |ui| self.header(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
-        egui::SidePanel::left("settings").exact_width(360.0).show(ctx, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.workspace(ui));
+        egui::SidePanel::left("settings")
+            .exact_width(360.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_enabled_ui(!self.splitting, |ui| self.sidebar(ui));
+                });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!self.splitting, |ui| self.workspace(ui));
+        });
+        if self.plan_dirty {
+            self.plan_dirty = false;
+            self.refresh_plan();
+        }
         self.dialogs(ctx);
     }
 
@@ -556,7 +722,9 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Excel 拆表工具");
-            ui.label("按关键列拆分数据行，或按关键行拆分数据列；保留样式、公式、合并单元格和打印设置");
+            ui.label(
+                "按关键列拆分数据行，或按关键行拆分数据列；保留样式、公式、合并单元格和打印设置",
+            );
             if ui.button("使用说明").clicked() {
                 self.help = true;
             }
@@ -582,7 +750,11 @@ impl App {
         ui.horizontal(|ui| {
             let before = self.sheet.clone();
             egui::ComboBox::from_id_salt("sheet")
-                .selected_text(if self.sheet.is_empty() { "未选择" } else { self.sheet.as_str() })
+                .selected_text(if self.sheet.is_empty() {
+                    "未选择"
+                } else {
+                    self.sheet.as_str()
+                })
                 .show_ui(ui, |ui| {
                     for name in self.sheets.clone() {
                         ui.selectable_value(&mut self.sheet, name.clone(), name);
@@ -592,7 +764,12 @@ impl App {
                 self.excluded.clear();
                 self.queue_preview();
             }
-            if ui.button("重新读取").on_hover_text("重新读取文件（F5）").clicked() && !self.input.is_empty() {
+            if ui
+                .button("重新读取")
+                .on_hover_text("重新读取文件（F5）")
+                .clicked()
+                && !self.input.is_empty()
+            {
                 self.set_input(PathBuf::from(&self.input));
             }
         });
@@ -604,11 +781,10 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(220.0));
             if before != self.output {
                 self.output_auto = false;
-                self.refresh_plan();
+                self.plan_dirty = true;
             }
             if ui.button("选择…").clicked() {
                 self.choose_output();
-                self.refresh_plan();
             }
         });
         if ui.button("打开输出目录").clicked() {
@@ -616,17 +792,26 @@ impl App {
             if path.is_dir() {
                 Self::open_dir(&path);
             } else {
-                self.dialog = Some(("输出目录".into(), format!("目录尚未创建：{}\n开始拆分后会自动创建。", path.display())));
+                self.dialog = Some((
+                    "输出目录".into(),
+                    format!("目录尚未创建：{}\n开始拆分后会自动创建。", path.display()),
+                ));
             }
         }
         ui.add_space(8.0);
         ui.heading("② 拆分设置");
         let before = self.mode_row;
         ui.horizontal(|ui| {
-            if ui.selectable_label(!self.mode_row, "按关键列拆分行").clicked() {
+            if ui
+                .selectable_label(!self.mode_row, "按关键列拆分行")
+                .clicked()
+            {
                 self.mode_row = false;
             }
-            if ui.selectable_label(self.mode_row, "按关键行拆分列").clicked() {
+            if ui
+                .selectable_label(self.mode_row, "按关键行拆分列")
+                .clicked()
+            {
                 self.mode_row = true;
             }
         });
@@ -731,17 +916,32 @@ impl App {
                         if let Some(column) = preview.preview_columns.get(index).copied() {
                             if self.mode_row {
                                 let right = preview.max_column - column + 1;
-                                if ui.button(format!("左侧固定到 {} 列（共 {column} 列）", column_letter(column))).clicked() {
+                                if ui
+                                    .button(format!(
+                                        "左侧固定到 {} 列（共 {column} 列）",
+                                        column_letter(column)
+                                    ))
+                                    .clicked()
+                                {
                                     self.header_cols = column.to_string();
                                     self.queue_preview();
                                     ui.close_menu();
                                 }
-                                if ui.button(format!("从 {} 列起固定到最右侧（共 {right} 列）", column_letter(column))).clicked() {
+                                if ui
+                                    .button(format!(
+                                        "从 {} 列起固定到最右侧（共 {right} 列）",
+                                        column_letter(column)
+                                    ))
+                                    .clicked()
+                                {
                                     self.footer_cols = right.to_string();
                                     self.queue_preview();
                                     ui.close_menu();
                                 }
-                            } else if ui.button(format!("设为关键列（{} 列）", column_letter(column))).clicked() {
+                            } else if ui
+                                .button(format!("设为关键列（{} 列）", column_letter(column)))
+                                .clicked()
+                            {
                                 self.key_column = column.to_string();
                                 self.queue_preview();
                                 ui.close_menu();
@@ -763,7 +963,10 @@ impl App {
                         "gap" => egui::Color32::GRAY,
                         _ => ui.visuals().text_color(),
                     };
-                    let response = ui.add(egui::Label::new(egui::RichText::new(label).color(color)).sense(egui::Sense::click()));
+                    let response = ui.add(
+                        egui::Label::new(egui::RichText::new(label).color(color))
+                            .sense(egui::Sense::click()),
+                    );
                     if self.mode_row {
                         if let Some(number) = row.row_no {
                             if response.clicked() {
@@ -776,12 +979,18 @@ impl App {
                         response.context_menu(|ui| {
                             if !self.mode_row {
                                 let bottom = preview.max_row - number + 1;
-                                if ui.button(format!("表头到第 {number} 行为止（共 {number} 行）")).clicked() {
+                                if ui
+                                    .button(format!("表头到第 {number} 行为止（共 {number} 行）"))
+                                    .clicked()
+                                {
                                     self.header_rows = number.to_string();
                                     self.queue_preview();
                                     ui.close_menu();
                                 }
-                                if ui.button(format!("表尾从第 {number} 行开始（共 {bottom} 行）")).clicked() {
+                                if ui
+                                    .button(format!("表尾从第 {number} 行开始（共 {bottom} 行）"))
+                                    .clicked()
+                                {
                                     self.footer_rows = bottom.to_string();
                                     self.queue_preview();
                                     ui.close_menu();
@@ -789,7 +998,8 @@ impl App {
                                 if ui.button("设为关键列仍请单击列标题").clicked() {
                                     ui.close_menu();
                                 }
-                            } else if ui.button(format!("设为关键行（第 {number} 行）")).clicked() {
+                            } else if ui.button(format!("设为关键行（第 {number} 行）")).clicked()
+                            {
                                 self.key_row = number.to_string();
                                 self.queue_preview();
                                 ui.close_menu();
@@ -813,13 +1023,24 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("全选").clicked() {
                 self.excluded.clear();
+                self.plan_dirty = true;
             }
             if ui.button("全不选").clicked() {
-                self.excluded = preview.split_objects.iter().map(|(name, _)| name.clone()).collect();
+                self.excluded = preview
+                    .split_objects
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                self.plan_dirty = true;
             }
             if ui.button("反选").clicked() {
-                let all: HashSet<String> = preview.split_objects.iter().map(|(name, _)| name.clone()).collect();
+                let all: HashSet<String> = preview
+                    .split_objects
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
                 self.excluded = all.difference(&self.excluded).cloned().collect();
+                self.plan_dirty = true;
             }
             let selected = self.selected_names();
             let unit = if self.mode_row { "列" } else { "行" };
@@ -829,33 +1050,56 @@ impl App {
                 .filter(|(name, _)| selected.iter().any(|item| item == name))
                 .map(|(_, count)| *count)
                 .sum();
-            ui.label(format!("共 {} 组 · 已选 {} 组 · {total} {unit}", preview.split_objects.len(), selected.len()));
+            ui.label(format!(
+                "共 {} 组 · 已选 {} 组 · {total} {unit}",
+                preview.split_objects.len(),
+                selected.len()
+            ));
         });
-        self.refresh_plan();
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for (name, count) in &preview.split_objects {
-                let mut on = !self.excluded.contains(name);
-                let output = if !on {
-                    "不输出".to_string()
-                } else {
-                    self.planned.iter().find(|(item, _)| item == name).map(|(_, file)| file.clone()).unwrap_or_default()
-                };
-                let unit = if self.mode_row { "列" } else { "行" };
-                if ui.checkbox(&mut on, format!("{name}    {count} {unit}    {output}")).changed() {
-                    if on {
-                        self.excluded.remove(name);
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for (name, count) in &preview.split_objects {
+                    let mut on = !self.excluded.contains(name);
+                    let output = if !on {
+                        "不输出".to_string()
                     } else {
-                        self.excluded.insert(name.clone());
+                        self.planned
+                            .iter()
+                            .find(|(item, _)| item == name)
+                            .map(|(_, file)| file.clone())
+                            .unwrap_or_default()
+                    };
+                    let unit = if self.mode_row { "列" } else { "行" };
+                    if ui
+                        .checkbox(&mut on, format!("{name}    {count} {unit}    {output}"))
+                        .changed()
+                    {
+                        if on {
+                            self.excluded.remove(name);
+                        } else {
+                            self.excluded.insert(name.clone());
+                        }
+                        self.plan_dirty = true;
                     }
                 }
-            }
-        });
+            });
         ui.horizontal(|ui| {
-            if ui.selectable_label(!self.single, "每个对象一个文件").clicked() {
+            if ui
+                .selectable_label(!self.single, "每个对象一个文件")
+                .clicked()
+                && self.single
+            {
                 self.single = false;
+                self.plan_dirty = true;
             }
-            if ui.selectable_label(self.single, "合并为一个工作簿").clicked() {
+            if ui
+                .selectable_label(self.single, "合并为一个工作簿")
+                .clicked()
+                && !self.single
+            {
                 self.single = true;
+                self.plan_dirty = true;
             }
         });
         if self.single {
@@ -863,7 +1107,11 @@ impl App {
         } else {
             ui.horizontal(|ui| {
                 ui.label("文件命名");
+                let before = self.template.clone();
                 ui.add(egui::TextEdit::singleline(&mut self.template).desired_width(280.0));
+                if before != self.template {
+                    self.plan_dirty = true;
+                }
             });
             ui.label("可用 {文件名}、{关键字}、{序号}、{工作表}");
             if let Some(error) = &self.naming_error {
@@ -890,7 +1138,10 @@ impl App {
                 }
             } else {
                 ui.label(&self.plan_text);
-                let ready = !self.input.trim().is_empty() && self.naming_error.is_none() && self.preview.is_some() && !self.selected_names().is_empty();
+                let ready = !self.input.trim().is_empty()
+                    && self.naming_error.is_none()
+                    && self.preview.is_some()
+                    && !self.selected_names().is_empty();
                 ui.add_enabled_ui(ready, |ui| {
                     if ui.button("开始拆分").clicked() {
                         self.start_split();
@@ -936,11 +1187,21 @@ fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
         ui.label(label);
         let parsed = value.trim().parse::<i32>().unwrap_or(0);
         let mut number = parsed;
-        if ui.add(egui::DragValue::new(&mut number).range(0..=1_048_576).speed(0.2)).changed() {
+        if ui
+            .add(
+                egui::DragValue::new(&mut number)
+                    .range(0..=1_048_576)
+                    .speed(0.2),
+            )
+            .changed()
+        {
             *value = number.max(0).to_string();
             changed = true;
         }
-        if ui.add(egui::TextEdit::singleline(value).desired_width(70.0)).changed() {
+        if ui
+            .add(egui::TextEdit::singleline(value).desired_width(70.0))
+            .changed()
+        {
             changed = true;
         }
     });
@@ -948,15 +1209,24 @@ fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
 }
 
 fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot) {
-    let mut cache = Cache { key: None, book: None };
+    let mut cache = Cache {
+        key: None,
+        book: None,
+    };
     let mut cached_path: Option<PathBuf> = None;
     while let Ok(job) = jobs.recv() {
         match job {
-            Job::Load { path, force, generation } => match cache.get(&path, force) {
+            Job::Load {
+                path,
+                force,
+                generation,
+            } => match cache.get(&path, force) {
                 Ok(book) => {
                     cached_path = Some(path);
                     let sheet = book.sheet(None);
-                    let (rows, cols) = sheet.map(|item| (item.max_row, item.max_col)).unwrap_or((0, 0));
+                    let (rows, cols) = sheet
+                        .map(|item| (item.max_row, item.max_col))
+                        .unwrap_or((0, 0));
                     let _ = results.send(Outcome::Loaded {
                         generation,
                         sheets: book.sheet_names(),
@@ -965,34 +1235,65 @@ fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot)
                     });
                 }
                 Err(message) => {
-                    let _ = results.send(Outcome::Failed { generation, message });
+                    let _ = results.send(Outcome::Failed {
+                        generation,
+                        message,
+                    });
                 }
             },
-            Job::Preview { generation, sheet, by_columns, leading, key, trailing } => {
+            Job::Preview {
+                generation,
+                sheet,
+                by_columns,
+                leading,
+                key,
+                trailing,
+            } => {
                 let Some(path) = cached_path.clone() else {
-                    let _ = results.send(Outcome::Failed { generation, message: "请先选择文件。".into() });
+                    let _ = results.send(Outcome::Failed {
+                        generation,
+                        message: "请先选择文件。".into(),
+                    });
                     continue;
                 };
                 match cache.get(&path, false) {
                     Ok(book) => match book.sheet(Some(&sheet)) {
-                        Ok(found) => match preview_sheet(&book, found, leading, key, trailing, by_columns) {
-                            Ok(preview) => {
-                                let _ = results.send(Outcome::Preview { generation, preview });
+                        Ok(found) => {
+                            match preview_sheet(&book, found, leading, key, trailing, by_columns) {
+                                Ok(preview) => {
+                                    let _ = results.send(Outcome::Preview {
+                                        generation,
+                                        preview,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = results.send(Outcome::Failed {
+                                        generation,
+                                        message: err.to_string(),
+                                    });
+                                }
                             }
-                            Err(err) => {
-                                let _ = results.send(Outcome::Failed { generation, message: err.to_string() });
-                            }
-                        },
+                        }
                         Err(err) => {
-                            let _ = results.send(Outcome::Failed { generation, message: err.to_string() });
+                            let _ = results.send(Outcome::Failed {
+                                generation,
+                                message: err.to_string(),
+                            });
                         }
                     },
                     Err(message) => {
-                        let _ = results.send(Outcome::Failed { generation, message });
+                        let _ = results.send(Outcome::Failed {
+                            generation,
+                            message,
+                        });
                     }
                 }
             }
-            Job::Split { request, generation, cancel } => match load_for_split(&request.input) {
+            Job::Split {
+                request,
+                generation,
+                cancel,
+            } => match cache.get(&request.input, false) {
                 Ok(book) => {
                     let mut callback = |done: u32, total: u32, name: Option<&str>| {
                         if let Ok(mut slot) = progress.lock() {
@@ -1016,10 +1317,10 @@ fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot)
                         }
                     }
                 }
-                Err(err) => {
+                Err(message) => {
                     let _ = results.send(Outcome::Failed {
                         generation,
-                        message: err.to_string(),
+                        message,
                     });
                 }
             },

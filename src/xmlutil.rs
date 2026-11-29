@@ -21,6 +21,9 @@ pub fn escape_attr(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
             _ => out.push(ch),
         }
     }
@@ -33,25 +36,50 @@ pub fn unescape(text: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         rest = &rest[pos..];
-        if let Some(end) = rest.find(';') {
-            let entity = &rest[..=end];
-            let ch = match entity {
-                "&amp;" => "&",
-                "&lt;" => "<",
-                "&gt;" => ">",
-                "&quot;" => "\"",
-                "&apos;" => "'",
-                _ => entity,
-            };
-            out.push_str(ch);
-            rest = &rest[end + 1..];
-        } else {
-            out.push('&');
-            rest = &rest[1..];
+        let body = &rest[1..];
+        if let Some(end) = body.find(';') {
+            let inner = &body[..end];
+            if !inner.is_empty() && !inner.contains('&') && !inner.contains('<') {
+                if let Some(decoded) = decode_entity(inner) {
+                    out.push(decoded);
+                    rest = &body[end + 1..];
+                    continue;
+                }
+            }
         }
+        out.push('&');
+        rest = &rest[1..];
     }
     out.push_str(rest);
     out
+}
+
+fn decode_entity(inner: &str) -> Option<char> {
+    match inner {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let num = inner.strip_prefix('#')?;
+            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                if hex.is_empty() {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                if num.is_empty() {
+                    return None;
+                }
+                num.parse::<u32>().ok()?
+            };
+            if code == 0 {
+                return None;
+            }
+            char::from_u32(code)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,21 +225,79 @@ pub fn open_and_inner(element: &str) -> (String, String) {
         return (open, String::new());
     }
     let rest = &element[i..];
-    let inner = rest.rfind("</").map(|pos| rest[..pos].to_string()).unwrap_or_default();
+    let inner = rest
+        .rfind("</")
+        .map(|pos| rest[..pos].to_string())
+        .unwrap_or_default();
     (open, inner)
 }
 
+/// Find the start index of `<tag` where the character immediately after `tag` is `>`, `/`,
+/// or ASCII whitespace, preventing prefix collisions like `<f` matching `<family/>` or
+/// `<formula` matching `<formula1>`.
+pub fn find_tag_start(xml: &str, tag: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let needle = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = xml[offset..].find(&needle) {
+        let pos = offset + rel;
+        let after = pos + needle.len();
+        if let Some(&next) = bytes.get(after) {
+            if matches!(next, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                return Some(pos);
+            }
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+/// Find the closing `>` of a start tag beginning at `xml[0]`, ignoring `>` inside single or
+/// double quoted attribute values.
+pub fn find_tag_end(xml: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut quote = 0u8;
+    for (i, &ch) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if ch == quote {
+                quote = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            quote = ch;
+        } else if ch == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_close_tag(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let bytes = xml.as_bytes();
+    let needle = format!("</{tag}");
+    let mut offset = 0;
+    while let Some(rel) = xml[offset..].find(&needle) {
+        let pos = offset + rel;
+        let mut i = pos + needle.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'>') {
+            return Some((pos, i + 1));
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
 pub fn element_text(xml: &str, tag: &str) -> Option<String> {
-    let start_token = format!("<{tag}");
-    let start = xml.find(&start_token)?;
-    let after = &xml[start + start_token.len()..];
-    let gt = after.find('>')?;
-    if after[..gt].trim_end().ends_with('/') {
+    let start = find_tag_start(xml, tag)?;
+    let from_open = &xml[start..];
+    let gt = find_tag_end(from_open)?;
+    if from_open[..gt].trim_end().ends_with('/') {
         return Some(String::new());
     }
-    let body = &after[gt + 1..];
-    let end_token = format!("</{tag}>");
-    let end = body.find(&end_token)?;
+    let body = &from_open[gt + 1..];
+    let (end, _) = find_close_tag(body, tag)?;
     Some(unescape(&body[..end]))
 }
 
@@ -220,47 +306,92 @@ pub fn local_name(tag: &str) -> &str {
 }
 
 pub fn ensure_xmlns_r(open: &str) -> String {
-    if open.contains("xmlns:r=") {
-        return open.to_string();
-    }
     let mut tag = parse_start_tag(open);
-    tag.attrs.push((
-        "xmlns:r".to_string(),
-        "http://schemas.openxmlformats.org/officeDocument/2006/relationships".to_string(),
-    ));
+    if attr(&tag.attrs, "xmlns").is_none() {
+        tag.attrs.push((
+            "xmlns".to_string(),
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main".to_string(),
+        ));
+    }
+    if attr(&tag.attrs, "xmlns:r").is_none() {
+        tag.attrs.push((
+            "xmlns:r".to_string(),
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships".to_string(),
+        ));
+    }
     render_start_tag(&tag)
 }
 
 /// Replace the text of every `<tag>...</tag>` element. Attribute order on the tag is kept.
-pub fn map_element_text(xml: &str, tag: &str, mut map: impl FnMut(&str) -> crate::error::Result<String>) -> crate::error::Result<String> {
+pub fn map_element_text(
+    xml: &str,
+    tag: &str,
+    mut map: impl FnMut(&str) -> crate::error::Result<String>,
+) -> crate::error::Result<String> {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    let start_token = format!("<{tag}");
-    let end_token = format!("</{tag}>");
-    while let Some(pos) = rest.find(&start_token) {
+    while let Some(pos) = find_tag_start(rest, tag) {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
-        let Some(gt) = after.find('>') else {
+        let Some(gt) = find_tag_end(after) else {
             out.push_str(after);
             return Ok(out);
         };
         let start_tag = &after[..=gt];
-        if start_tag.trim_end().ends_with("/>") {
+        if start_tag[..gt].trim_end().ends_with('/') {
             out.push_str(start_tag);
             rest = &after[gt + 1..];
             continue;
         }
         let body = &after[gt + 1..];
-        let Some(end) = body.find(&end_token) else {
+        let Some((end, close_end)) = find_close_tag(body, tag) else {
             out.push_str(after);
             return Ok(out);
         };
         let mapped = map(&unescape(&body[..end]))?;
         out.push_str(start_tag);
         out.push_str(&escape_text(&mapped));
-        out.push_str(&end_token);
-        rest = &body[end + end_token.len()..];
+        out.push_str(&body[end..close_end]);
+        rest = &body[close_end..];
     }
     out.push_str(rest);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescape_handles_named_and_numeric_entities() {
+        assert_eq!(unescape("A&amp;B&lt;C&gt;&quot;&apos;"), "A&B<C>\"'");
+        assert_eq!(
+            unescape("line1&#10;line2&#x0A;&#x0d;&#9;&#65;"),
+            "line1\nline2\n\r\tA"
+        );
+        assert_eq!(unescape("&#x4E2D;&#25991;"), "中文");
+        assert_eq!(
+            unescape("keep &unknown; and &amp"),
+            "keep &unknown; and &amp"
+        );
+    }
+
+    #[test]
+    fn escape_attr_escapes_control_whitespace() {
+        assert_eq!(
+            escape_attr("a\nb\rc\td\"&<>"),
+            "a&#10;b&#13;c&#9;d&quot;&amp;&lt;&gt;"
+        );
+    }
+
+    #[test]
+    fn tag_matching_respects_boundaries_and_quoted_gt() {
+        let xml = r#"<r><family val="2"/><formula1 attr="a>b">A1&gt;0</formula1><formula attr="x>y">B1+1</formula></r>"#;
+        assert_eq!(element_text(xml, "f"), None);
+        assert_eq!(element_text(xml, "formula").as_deref(), Some("B1+1"));
+        assert_eq!(element_text(xml, "formula1").as_deref(), Some("A1>0"));
+        let mapped = map_element_text(xml, "formula", |s| Ok(format!("={s}"))).unwrap();
+        assert!(mapped.contains(r#"<formula1 attr="a>b">A1&gt;0</formula1>"#));
+        assert!(mapped.contains(r#"<formula attr="x>y">=B1+1</formula>"#));
+    }
 }

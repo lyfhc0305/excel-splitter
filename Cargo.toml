@@ -2,7 +2,7 @@
 name = "excel-splitter"
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.100.1"
 description = "按关键列或关键行拆分 Excel，并保留表格格式"
 license = "MIT"
 publish = false
