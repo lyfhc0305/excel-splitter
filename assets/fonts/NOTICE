@@ -1,0 +1,6 @@
+DroidSansFallbackFull.ttf
+Copyright Google Inc. / Android Open Source Project
+Licensed under the Apache License, Version 2.0.
+
+Bundled so the Windows and macOS single-file builds can draw Chinese text
+without depending on a particular system font file format.

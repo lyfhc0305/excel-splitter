@@ -1,0 +1,3 @@
+# Statically link the Windows CRT so the exe does not need a separate VC++ runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
