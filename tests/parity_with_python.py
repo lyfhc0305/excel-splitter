@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import datetime
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import openpyxl
+from openpyxl.cell.cell import MergedCell
 from openpyxl.comments import Comment
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -73,6 +77,11 @@ def snapshot(path):
             cells = {}
             for row in sheet.iter_rows():
                 for cell in row:
+                    # Rust preserves styles (e.g. outer borders) on merged slave cells while
+                    # legacy Python skipped MergedCell completely; skip MergedCell in the
+                    # parity snapshot and verify merge-slave borders directly on Rust output.
+                    if isinstance(cell, MergedCell):
+                        continue
                     if cell.value is None and not cell.has_style:
                         continue
                     cells[cell.coordinate] = {
@@ -270,6 +279,41 @@ def build_blank_and_date_sheet(path: Path):
     book.close()
 
 
+def validate_ooxml(path: Path):
+    errors = []
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        for name in names:
+            if name.endswith((".xml", ".rels")):
+                try:
+                    ET.fromstring(zf.read(name))
+                except ET.ParseError as exc:
+                    errors.append(f"{path.name}:{name}: invalid XML: {exc}")
+        for name in names:
+            if not name.endswith(".rels"):
+                continue
+            root = ET.fromstring(zf.read(name))
+            base = "" if name == "_rels/.rels" else name[:-5].replace("/_rels/", "/")
+            base_dir = posixpath.dirname(base)
+            for rel in root:
+                if rel.attrib.get("TargetMode") == "External":
+                    continue
+                target = rel.attrib.get("Target", "")
+                resolved = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(base_dir, target))
+                if resolved not in names:
+                    errors.append(f"{path.name}:{name}: dangling rel target {target} -> {resolved}")
+        for name in names:
+            if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                root = ET.fromstring(zf.read(name))
+                dims = [c for c in root if c.tag.endswith("}dimension") or c.tag == "dimension"]
+                if len(dims) != 1:
+                    errors.append(f"{path.name}:{name}: expected 1 <dimension>, got {len(dims)}")
+                for elem in root.iter():
+                    if elem.tag.endswith("}pageSetup") and any(k.endswith("}id") or k == "id" for k in elem.attrib):
+                        errors.append(f"{path.name}:{name}: pageSetup retains r:id")
+    return errors
+
+
 def compare_dirs(python_dir: Path, rust_dir: Path):
     python_files = sorted(path.name for path in python_dir.glob("*.xlsx"))
     rust_files = sorted(path.name for path in rust_dir.glob("*.xlsx"))
@@ -278,6 +322,7 @@ def compare_dirs(python_dir: Path, rust_dir: Path):
         mismatches.append(f"文件名: python={python_files} rust={rust_files}")
         return mismatches
     for name in python_files:
+        mismatches.extend(validate_ooxml(rust_dir / name))
         mismatches.extend(differ(snapshot(python_dir / name), snapshot(rust_dir / name), name))
     return mismatches
 

@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use crate::group::{assemble_groups, select_groups, validate_parameters, Groups};
 use crate::names::{plan_file_names, safe_file_name, unique_name, DEFAULT_NAME_TEMPLATE};
-use crate::xlsx::{build_combined_file, build_one_file, Book, Sheet};
+use crate::xlsx::{build_combined_file, build_one_file_with_index, index_sheet, Book, Sheet};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -60,9 +60,7 @@ pub fn load_for_split(path: &Path) -> Result<Book> {
 
 fn load_converted(path: &Path) -> Result<Book> {
     let converted = crate::convert::convert_to_xlsx(path)?;
-    let book = crate::xlsx::load_path(&converted);
-    let _ = fs::remove_file(&converted);
-    book
+    crate::xlsx::load_path(converted.path())
 }
 
 pub fn collect_sheet_groups(
@@ -73,8 +71,16 @@ pub fn collect_sheet_groups(
     trailing: u32,
     by_columns: bool,
 ) -> Result<Groups> {
-    let max_size = if by_columns { sheet.max_col } else { sheet.max_row };
-    let max_key = if by_columns { sheet.max_row } else { sheet.max_col };
+    let max_size = if by_columns {
+        sheet.max_col
+    } else {
+        sheet.max_row
+    };
+    let max_key = if by_columns {
+        sheet.max_row
+    } else {
+        sheet.max_col
+    };
     validate_parameters(
         max_size,
         max_key,
@@ -85,11 +91,18 @@ pub fn collect_sheet_groups(
     )?;
     let mut entries = Vec::new();
     for index in (leading + 1)..=(max_size - trailing) {
-        let (row, col) = if by_columns { (key, index) } else { (index, key) };
+        let (row, col) = if by_columns {
+            (key, index)
+        } else {
+            (index, key)
+        };
         let (anchor_row, anchor_col) = sheet.resolve_merge(row, col);
         let coordinate = format!("{}{anchor_row}", crate::refs::column_letter(anchor_col));
         let value = book.cell_value(sheet, row, col);
-        if matches!(value, crate::dates::ExcelValue::Formula(_) | crate::dates::ExcelValue::Error(_)) {
+        if matches!(
+            value,
+            crate::dates::ExcelValue::Formula(_) | crate::dates::ExcelValue::Error(_)
+        ) {
             return Err(Error::msg(format!(
                 "分组关键单元格 {coordinate} 包含公式或错误值，请先将关键字转换为有效的固定值。"
             )));
@@ -136,7 +149,10 @@ pub fn split_book(
         request.by_columns,
     )?;
     let groups = select_groups(&groups, request.groups.as_deref())?;
-    let template = request.name_template.as_deref().unwrap_or(DEFAULT_NAME_TEMPLATE);
+    let template = request
+        .name_template
+        .as_deref()
+        .unwrap_or(DEFAULT_NAME_TEMPLATE);
     if !request.single_workbook {
         crate::names::validate_name_template(template)?;
     }
@@ -161,14 +177,18 @@ pub fn split_book(
         let stem = format!(
             "{}_拆分",
             safe_file_name(
-                request.input.file_stem().and_then(|stem| stem.to_str()).unwrap_or("未命名"),
+                request
+                    .input
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("未命名"),
                 80
             )
         );
         let file_name = unique_name(&stem, &mut reserved, ".xlsx");
-        for (index, (group_name, _)) in groups.items.iter().enumerate() {
-            step(&mut progress, cancel, index as u32, total, Some(group_name))?;
-        }
+        let mut on_group = |done: u32, group_total: u32, group_name: &str| {
+            step(&mut progress, cancel, done, group_total, Some(group_name))
+        };
         let (bytes, group_warnings, titles) = build_combined_file(
             book,
             sheet,
@@ -177,6 +197,7 @@ pub fn split_book(
             request.trailing,
             request.by_columns,
             &file_name,
+            Some(&mut on_group),
         )?;
         warnings = group_warnings;
         sheet_titles = titles;
@@ -185,18 +206,26 @@ pub fn split_book(
         step(&mut progress, cancel, total, total, None)?;
         staged.push((temp, destination.join(file_name)));
     } else {
+        let sheet_index = index_sheet(sheet, request.by_columns);
         let names = plan_file_names(
             template,
-            request.input.file_stem().and_then(|stem| stem.to_str()).unwrap_or("未命名"),
+            request
+                .input
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("未命名"),
             &sheet.name,
             &groups.names(),
             reserved.iter().cloned(),
         )?;
-        for (index, ((group_name, indexes), file_name)) in groups.items.iter().zip(names.iter()).enumerate() {
+        for (index, ((group_name, indexes), file_name)) in
+            groups.items.iter().zip(names.iter()).enumerate()
+        {
             step(&mut progress, cancel, index as u32, total, Some(group_name))?;
-            let (bytes, group_warnings) = build_one_file(
+            let (bytes, group_warnings) = build_one_file_with_index(
                 book,
                 sheet,
+                &sheet_index,
                 indexes,
                 request.leading,
                 request.trailing,
@@ -327,5 +356,66 @@ mod tests {
         let err = step(&mut slot, Some(&flag), 2, 2, Some("丙")).unwrap_err();
         assert!(err.is_cancelled());
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn combined_workbook_reports_progress_and_honors_cancel() {
+        let dir = std::env::temp_dir().join(format!("excel-splitter-combined-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = DirGuard(dir.clone());
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font/></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>"#;
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>组</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>甲</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>乙</t></is></c></row><row r="4"><c r="A4" t="inlineStr"><is><t>丙</t></is></c></row></sheetData></worksheet>"#;
+        let wb = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            let opt = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "_rels/.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                ),
+                ("xl/workbook.xml", wb),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+                ),
+                ("xl/styles.xml", styles),
+                ("xl/worksheets/sheet1.xml", sheet),
+            ] {
+                z.start_file(name, opt).unwrap();
+                z.write_all(data.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let book = crate::xlsx::load_bytes(&cursor.into_inner()).unwrap();
+        let req = SplitRequest {
+            input: dir.join("in.xlsx"),
+            sheet: None,
+            by_columns: false,
+            leading: 1,
+            key: 1,
+            trailing: 0,
+            output_dir: Some(dir.join("out")),
+            groups: None,
+            name_template: None,
+            single_workbook: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut cb = |done: u32, total: u32, name: Option<&str>| {
+            seen.push((done, total, name.map(str::to_string)));
+            if done == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let err = split_book(&book, &req, Some(&mut cb), Some(&cancel))
+            .err()
+            .unwrap();
+        assert!(err.is_cancelled());
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].2.as_deref(), Some("甲"));
+        assert_eq!(seen[1].2.as_deref(), Some("乙"));
     }
 }

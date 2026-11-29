@@ -104,7 +104,12 @@ pub fn save_settings(path: &Path, settings: &Settings) {
         let _ = fs::create_dir_all(parent);
     }
     let temp = path.with_extension("tmp");
-    if fs::write(&temp, serde_json::to_string_pretty(&body).unwrap_or_default()).is_ok() {
+    if fs::write(
+        &temp,
+        serde_json::to_string_pretty(&body).unwrap_or_default(),
+    )
+    .is_ok()
+    {
         let _ = fs::rename(&temp, path);
     }
 }

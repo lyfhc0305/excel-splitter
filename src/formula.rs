@@ -14,7 +14,8 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-static SN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[1-9](\.[0-9]+)?[Ee]$").expect("sn"));
+static SN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]+(\.[0-9]*)?|\.[0-9]+)[Ee]$").expect("sn"));
 
 #[derive(Clone, Debug)]
 pub struct Mapper {
@@ -96,21 +97,35 @@ impl Mapper {
             prefix = format!("{sheet_out}!");
             text = rest.to_string();
         }
+        if text.starts_with('#') {
+            return Ok(format!("{prefix}{text}"));
+        }
         let parts: Vec<&str> = text.split(':').collect();
         if parts.len() <= 2 {
-            if let Some(cells) = parts.iter().map(|part| parse_cell(part)).collect::<Option<Vec<_>>>() {
+            if let Some(cells) = parts
+                .iter()
+                .map(|part| parse_cell(part))
+                .collect::<Option<Vec<_>>>()
+            {
                 // Three letters past XFD, or a row past the grid, is a defined name.
-                let out_of_grid = cells.iter().any(|cell| {
-                    column_index(&cell.col).is_none() || cell.row > 1_048_576
-                });
+                let out_of_grid = cells
+                    .iter()
+                    .any(|cell| column_index(&cell.col).is_none() || cell.row > 1_048_576);
                 if out_of_grid {
+                    if parts.len() == 1 {
+                        self.names.insert(text.clone());
+                    }
                     return Ok(format!("{prefix}{text}"));
                 }
                 return Ok(self.map_cells(&prefix, &cells));
             }
         }
         if parts.len() == 2 {
-            if let Some(axes) = parts.iter().map(|part| parse_axis(part)).collect::<Option<Vec<_>>>() {
+            if let Some(axes) = parts
+                .iter()
+                .map(|part| parse_axis(part))
+                .collect::<Option<Vec<_>>>()
+            {
                 let cols = axes.iter().all(|axis| axis.is_col);
                 let rows = axes.iter().all(|axis| !axis.is_col);
                 if cols || rows {
@@ -207,28 +222,27 @@ impl Mapper {
         } else {
             format!("={formula}")
         };
-        let mut tokens = tokenize(&source).map_err(|_| {
-            Error::msg(format!("无法安全解析公式：{formula}"))
-        })?;
+        let mut tokens =
+            tokenize(&source).map_err(|_| Error::msg(format!("无法安全解析公式：{formula}")))?;
         for token in &mut tokens {
             if token.kind == Kind::Operand && token.subtype == Sub::Range {
                 token.value = self.reference(&token.value)?;
             }
             if token.kind == Kind::Func
                 && token.subtype == Sub::Open
-                && matches!(token.value.to_ascii_uppercase().as_str(), "INDIRECT(" | "OFFSET(")
+                && matches!(
+                    token.value.to_ascii_uppercase().as_str(),
+                    "INDIRECT(" | "OFFSET("
+                )
             {
                 return Err(Error::msg(
-                    "INDIRECT/OFFSET 动态引用无法可靠地随拆分调整，请先将公式转换为值。".to_string(),
+                    "INDIRECT/OFFSET 动态引用无法可靠地随拆分调整，请先将公式转换为值。"
+                        .to_string(),
                 ));
             }
         }
         let body: String = tokens.iter().map(|token| token.value.as_str()).collect();
-        Ok(if had_equals {
-            format!("={body}")
-        } else {
-            body
-        })
+        Ok(if had_equals { format!("={body}") } else { body })
     }
 
     /// Shift a conditional-format or validation formula from the original anchor to the
@@ -238,8 +252,12 @@ impl Mapper {
             return Ok(String::new());
         }
         let had_equals = formula.starts_with('=');
-        let shifted = translate_formula(&format!("={}", formula.trim_start_matches('=')), origin, dest)
-            .map_err(|_| Error::msg(format!("无法调整条件格式或数据验证公式：{formula}")))?;
+        let shifted = translate_formula(
+            &format!("={}", formula.trim_start_matches('=')),
+            origin,
+            dest,
+        )
+        .map_err(|_| Error::msg(format!("无法调整条件格式或数据验证公式：{formula}")))?;
         let mapped = self.formula(&shifted)?;
         Ok(if had_equals {
             mapped
@@ -263,7 +281,31 @@ fn render_axis(axis: &AxisRef, value: u32) -> String {
 }
 
 fn split_bang(text: &str) -> Option<(&str, &str)> {
-    text.rsplit_once('!')
+    if text.starts_with('#') {
+        return None;
+    }
+    if text.starts_with('\'') {
+        let bytes = text.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'!') {
+                    let sheet = &text[..=i];
+                    let rest = &text[i + 2..];
+                    return (!rest.is_empty()).then_some((sheet, rest));
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let (sheet, rest) = text.split_once('!')?;
+    (!sheet.is_empty() && !rest.is_empty()).then_some((sheet, rest))
 }
 
 pub fn bisect_left(values: &[u32], target: u32) -> usize {
@@ -323,7 +365,7 @@ impl Token {
             Sub::Text
         } else if value.starts_with('#') {
             Sub::Error
-        } else if value == "TRUE" || value == "FALSE" {
+        } else if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
             Sub::Logical
         } else if value.parse::<f64>().is_ok() {
             Sub::Number
@@ -367,7 +409,7 @@ fn tokenize(formula: &str) -> std::result::Result<Vec<Token>, ()> {
                 let n = parse_error(&chars, offset, &mut items, &mut token)?;
                 offset += n;
             }
-            ' ' | '\n' => {
+            ' ' | '\n' | '\r' | '\t' => {
                 let n = parse_whitespace(&chars, offset, &mut items);
                 offset += n;
             }
@@ -400,7 +442,23 @@ fn tokenize(formula: &str) -> std::result::Result<Vec<Token>, ()> {
 fn is_token_ender(ch: char) -> bool {
     matches!(
         ch,
-        ',' | ';' | '}' | ')' | ' ' | '+' | '-' | '*' | '/' | '^' | '&' | '=' | '>' | '<' | '%' | '\n'
+        ',' | ';'
+            | '}'
+            | ')'
+            | ' '
+            | '+'
+            | '-'
+            | '*'
+            | '/'
+            | '^'
+            | '&'
+            | '='
+            | '>'
+            | '<'
+            | '%'
+            | '\n'
+            | '\r'
+            | '\t'
     )
 }
 
@@ -453,7 +511,11 @@ fn assert_empty(token: &[char], can_follow: &[char]) -> std::result::Result<(), 
     Ok(())
 }
 
-fn parse_brackets(chars: &[char], offset: usize, token: &mut Vec<char>) -> std::result::Result<usize, ()> {
+fn parse_brackets(
+    chars: &[char],
+    offset: usize,
+    token: &mut Vec<char>,
+) -> std::result::Result<usize, ()> {
     let mut depth = 0i32;
     for (idx, ch) in chars[offset..].iter().enumerate() {
         if *ch == '[' {
@@ -476,8 +538,21 @@ fn parse_error(
     token: &mut Vec<char>,
 ) -> std::result::Result<usize, ()> {
     assert_empty(token, &['!'])?;
-    const ERRORS: [&str; 8] = [
-        "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA",
+    const ERRORS: [&str; 14] = [
+        "#NULL!",
+        "#DIV/0!",
+        "#VALUE!",
+        "#REF!",
+        "#NAME?",
+        "#NUM!",
+        "#N/A",
+        "#GETTING_DATA",
+        "#SPILL!",
+        "#CALC!",
+        "#CONNECT!",
+        "#BLOCKED!",
+        "#UNKNOWN!",
+        "#FIELD!",
     ];
     let rest: String = chars[offset..].iter().collect();
     for err in ERRORS {
@@ -493,7 +568,7 @@ fn parse_error(
 
 fn parse_whitespace(chars: &[char], offset: usize, items: &mut Vec<Token>) -> usize {
     let mut i = offset;
-    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\n') {
+    while i < chars.len() && matches!(chars[i], ' ' | '\n' | '\r' | '\t') {
         i += 1;
     }
     let text: String = chars[offset..i].iter().collect();
@@ -554,7 +629,11 @@ fn parse_opener(
     Ok(())
 }
 
-fn parse_closer(ch: char, items: &mut Vec<Token>, stack: &mut Vec<Kind>) -> std::result::Result<(), ()> {
+fn parse_closer(
+    ch: char,
+    items: &mut Vec<Token>,
+    stack: &mut Vec<Kind>,
+) -> std::result::Result<(), ()> {
     let kind = stack.pop().ok_or(())?;
     let expected = if kind == Kind::Array { '}' } else { ')' };
     if ch != expected {
@@ -595,7 +674,11 @@ fn consume_scientific(chars: &[char], offset: &mut usize, token: &mut Vec<char>)
 
 /// Move relative references from `origin` to `dest`. Absolute references stay put.
 /// The formula must start with `=`. Returns a formula that still starts with `=`.
-pub fn translate_formula(formula: &str, origin: &str, dest: &str) -> std::result::Result<String, String> {
+pub fn translate_formula(
+    formula: &str,
+    origin: &str,
+    dest: &str,
+) -> std::result::Result<String, String> {
     let (origin_row, origin_col) = anchor_parts(origin).map_err(|e| e.to_string())?;
     let (dest_row, dest_col) = anchor_parts(dest).map_err(|e| e.to_string())?;
     let row_delta = dest_row as i64 - origin_row as i64;
@@ -620,25 +703,34 @@ pub fn translate_formula(formula: &str, origin: &str, dest: &str) -> std::result
 
 fn anchor_parts(cell: &str) -> Result<(u32, u32)> {
     let parsed = parse_cell(cell).ok_or_else(|| Error::msg(format!("无效的锚点单元格：{cell}")))?;
-    let col = column_index(&parsed.col).ok_or_else(|| Error::msg(format!("无效的锚点单元格：{cell}")))?;
+    let col =
+        column_index(&parsed.col).ok_or_else(|| Error::msg(format!("无效的锚点单元格：{cell}")))?;
     Ok((parsed.row, col))
 }
 
-fn translate_range(range: &str, row_delta: i64, col_delta: i64) -> std::result::Result<String, String> {
+fn translate_range(
+    range: &str,
+    row_delta: i64,
+    col_delta: i64,
+) -> std::result::Result<String, String> {
     let (ws, body) = if let Some((sheet, rest)) = split_bang(range) {
         (format!("{sheet}!"), rest)
     } else {
         (String::new(), range)
     };
     if let Some((a, b)) = body.split_once(':') {
-        if parse_axis(a).is_some_and(|axis| !axis.is_col) && parse_axis(b).is_some_and(|axis| !axis.is_col) {
+        if parse_axis(a).is_some_and(|axis| !axis.is_col)
+            && parse_axis(b).is_some_and(|axis| !axis.is_col)
+        {
             return Ok(format!(
                 "{ws}{}:{}",
                 translate_row_token(a, row_delta)?,
                 translate_row_token(b, row_delta)?
             ));
         }
-        if parse_axis(a).is_some_and(|axis| axis.is_col) && parse_axis(b).is_some_and(|axis| axis.is_col) {
+        if parse_axis(a).is_some_and(|axis| axis.is_col)
+            && parse_axis(b).is_some_and(|axis| axis.is_col)
+        {
             return Ok(format!(
                 "{ws}{}:{}",
                 translate_col_token(a, col_delta)?,
@@ -652,8 +744,14 @@ fn translate_range(range: &str, row_delta: i64, col_delta: i64) -> std::result::
         return Ok(format!("{ws}{}", parts.join(":")));
     }
     if let Some(cell) = parse_cell(body) {
-        let col = translate_col_token(&format!("{}{}", if cell.col_abs { "$" } else { "" }, cell.col), col_delta)?;
-        let row = translate_row_token(&format!("{}{}", if cell.row_abs { "$" } else { "" }, cell.row), row_delta)?;
+        let col = translate_col_token(
+            &format!("{}{}", if cell.col_abs { "$" } else { "" }, cell.col),
+            col_delta,
+        )?;
+        let row = translate_row_token(
+            &format!("{}{}", if cell.row_abs { "$" } else { "" }, cell.row),
+            row_delta,
+        )?;
         return Ok(format!("{ws}{col}{row}"));
     }
     Ok(range.to_string())
@@ -665,7 +763,7 @@ fn translate_row_token(token: &str, delta: i64) -> std::result::Result<String, S
     }
     let row: i64 = token.parse().map_err(|_| "行号无效".to_string())?;
     let new_row = row + delta;
-    if new_row <= 0 {
+    if new_row <= 0 || new_row > 1_048_576 {
         return Err("Formula out of range".into());
     }
     Ok(new_row.to_string())
@@ -702,13 +800,19 @@ mod tests {
 
     #[test]
     fn formula_tokens_and_absolute_references() {
-        let result = map_rows("=IF(A4=\"A4\",LOG10($B$4),SUM(B1:B6))", &[(1, 1), (4, 2), (6, 3)]);
+        let result = map_rows(
+            "=IF(A4=\"A4\",LOG10($B$4),SUM(B1:B6))",
+            &[(1, 1), (4, 2), (6, 3)],
+        );
         assert_eq!(result, "=IF(A2=\"A4\",LOG10($B$2),SUM(B1:B3))");
     }
 
     #[test]
     fn deleted_refs_are_errors_not_other_groups() {
-        assert_eq!(map_rows("=B3+SUM(B2:B3)", &[(1, 1), (4, 2)]), "=#REF!+SUM(#REF!)");
+        assert_eq!(
+            map_rows("=B3+SUM(B2:B3)", &[(1, 1), (4, 2)]),
+            "=#REF!+SUM(#REF!)"
+        );
     }
 
     #[test]
@@ -760,5 +864,42 @@ mod tests {
         mapper.indices = vec![4];
         assert_eq!(mapper.hyperlink("Sheet!A4").unwrap(), "Sheet!A3");
         assert_eq!(mapper.hyperlink("Sheet!A3").unwrap(), "#REF!");
+    }
+
+    #[test]
+    fn formula_edge_cases_whitespace_errors_booleans_sci_names_and_bounds() {
+        let mut mapper = Mapper::new(&[1, 3], false, "Sheet1", "Sheet1");
+        // Whitespace with \r and \t, lowercase booleans, modern errors, scientific notation
+        assert_eq!(
+            mapper
+                .formula("=IF(true,\t0.5e-3+12e+5,\r\nfalse)")
+                .unwrap(),
+            "=IF(true,\t0.5e-3+12e+5,\r\nfalse)"
+        );
+        assert_eq!(
+            mapper
+                .formula("=IFERROR(A3,#SPILL!)+IFERROR(B1,#CALC!)")
+                .unwrap(),
+            "=IFERROR(A2,#SPILL!)+IFERROR(B1,#CALC!)"
+        );
+        assert_eq!(
+            mapper.formula("=Sheet1!#REF!+A3").unwrap(),
+            "=Sheet1!#REF!+A2"
+        );
+        // Out-of-grid names like XFE1 (> XFD) or A2000000 (> 1_048_576) must be recorded in mapper.names
+        assert_eq!(
+            mapper.formula("=SUM(XFE1,A2000000,A3)").unwrap(),
+            "=SUM(XFE1,A2000000,A2)"
+        );
+        assert!(mapper.names.contains("XFE1"));
+        assert!(mapper.names.contains("A2000000"));
+        assert!(!mapper.names.contains("true"));
+        assert!(!mapper.names.contains("false"));
+        // Row translation must reject > 1_048_576
+        assert!(translate_formula("=A1048576", "A1", "A2").is_err());
+        assert_eq!(
+            translate_formula("=A1048575", "A1", "A2").unwrap(),
+            "=A1048576"
+        );
     }
 }

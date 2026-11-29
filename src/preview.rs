@@ -44,7 +44,9 @@ pub fn preview_sheet(
     if by_columns {
         Ok(preview_by_row(book, sheet, leading, key, trailing, &groups))
     } else {
-        Ok(preview_by_column(book, sheet, leading, key, trailing, &groups))
+        Ok(preview_by_column(
+            book, sheet, leading, key, trailing, &groups,
+        ))
     }
 }
 
@@ -65,11 +67,22 @@ fn preview_by_column(
         .iter()
         .map(|column| {
             let mark = if *column == key_column { "★ " } else { "" };
-            format!("{mark}{}", column_label(*column, &cell_text(book, sheet, label_row, *column)))
+            format!(
+                "{mark}{}",
+                column_label(*column, &cell_text(book, sheet, label_row, *column))
+            )
         })
         .collect();
     let mut preview_rows = Vec::new();
-    add_rows(&mut preview_rows, book, sheet, &sample_indices(1, header_rows, 6, 3), "header", &preview_columns, None);
+    add_rows(
+        &mut preview_rows,
+        book,
+        sheet,
+        &sample_indices(1, header_rows, 6, 3),
+        "header",
+        &preview_columns,
+        None,
+    );
     add_rows(
         &mut preview_rows,
         book,
@@ -95,9 +108,23 @@ fn preview_by_column(
     }
     let key_choices = choices
         .into_iter()
-        .map(|column| (column, column_label(column, &cell_text(book, sheet, label_row, column))))
+        .map(|column| {
+            (
+                column,
+                column_label(column, &cell_text(book, sheet, label_row, column)),
+            )
+        })
         .collect();
-    finish(sheet, preview_columns, column_headers, Some(key_column), preview_rows, key_choices, groups, data_end - header_rows)
+    finish(
+        sheet,
+        preview_columns,
+        column_headers,
+        Some(key_column),
+        preview_rows,
+        key_choices,
+        groups,
+        data_end - header_rows,
+    )
 }
 
 fn preview_by_row(
@@ -115,9 +142,13 @@ fn preview_by_row(
     let column_headers = preview_columns
         .iter()
         .map(|column| {
-            let fixed = *column <= header_cols || footer_start.is_some_and(|start| *column >= start);
+            let fixed =
+                *column <= header_cols || footer_start.is_some_and(|start| *column >= start);
             let suffix = if fixed { "（固定）" } else { "" };
-            format!("{}{suffix}", column_label(*column, &cell_text(book, sheet, key_row, *column)))
+            format!(
+                "{}{suffix}",
+                column_label(*column, &cell_text(book, sheet, key_row, *column))
+            )
         })
         .collect();
     let mut rows: Vec<u32> = sample_indices(1, max_row, 25, 3);
@@ -129,7 +160,15 @@ fn preview_by_row(
     rows.sort_unstable();
     rows.dedup();
     let mut preview_rows = Vec::new();
-    add_rows(&mut preview_rows, book, sheet, &rows, "data", &preview_columns, None);
+    add_rows(
+        &mut preview_rows,
+        book,
+        sheet,
+        &rows,
+        "data",
+        &preview_columns,
+        None,
+    );
     for row in &mut preview_rows {
         if row.row_no == Some(key_row) {
             row.kind = "keyrow";
@@ -186,12 +225,17 @@ fn finish(
         sheet_title: sheet.name.clone(),
         max_row: sheet.max_row,
         max_column: sheet.max_col,
-        key_position: key_column.and_then(|column| preview_columns.iter().position(|item| *item == column)),
+        key_position: key_column
+            .and_then(|column| preview_columns.iter().position(|item| *item == column)),
         preview_columns,
         column_headers,
         preview_rows,
         key_choices,
-        split_objects: groups.items.iter().map(|(name, indexes)| (name.clone(), indexes.len())).collect(),
+        split_objects: groups
+            .items
+            .iter()
+            .map(|(name, indexes)| (name.clone(), indexes.len()))
+            .collect(),
         blank_group: groups.blank.clone(),
         data_count,
     }
@@ -248,7 +292,10 @@ fn add_rows(
             row_no: Some(*row),
             gap: None,
             kind,
-            values: columns.iter().map(|column| cell_text(book, sheet, *row, *column)).collect(),
+            values: columns
+                .iter()
+                .map(|column| cell_text(book, sheet, *row, *column))
+                .collect(),
         });
         previous = Some(*row);
     }

@@ -53,7 +53,11 @@ pub fn validate_name_template(template: &str) -> Result<()> {
         .captures_iter(template)
         .map(|cap| cap.get(1).map(|m| m.as_str()).unwrap_or(""))
         .collect();
-    if let Some(unknown) = fields.iter().copied().find(|field| !NAME_FIELDS.contains(field)) {
+    if let Some(unknown) = fields
+        .iter()
+        .copied()
+        .find(|field| !NAME_FIELDS.contains(field))
+    {
         return Err(Error::msg(format!(
             "文件命名规则含未知占位符 {{{unknown}}}；可用 {{文件名}}、{{关键字}}、{{序号}}、{{工作表}}。"
         )));
@@ -142,7 +146,15 @@ mod tests {
     fn sheet_titles_are_valid_and_unique() {
         let mut used = HashSet::new();
         let long = "x".repeat(40);
-        let names = ["a/b", "A_B", "'引号'", "History", long.as_str(), long.as_str(), " "];
+        let names = [
+            "a/b",
+            "A_B",
+            "'引号'",
+            "History",
+            long.as_str(),
+            long.as_str(),
+            " ",
+        ];
         let titles: Vec<_> = names
             .into_iter()
             .map(|name| safe_sheet_title(name, &mut used))
@@ -170,15 +182,29 @@ mod tests {
         assert_eq!(names, ["表_甲_2.xlsx", "表_A_B.xlsx"]);
         let many: Vec<String> = (0..10).map(|i| i.to_string()).collect();
         let none: [&str; 0] = [];
-        let names = plan_file_names("{序号}-{关键字}（{工作表}）", "表", "分配", &many, none).unwrap();
+        let names =
+            plan_file_names("{序号}-{关键字}（{工作表}）", "表", "分配", &many, none).unwrap();
         assert_eq!(names[0], "01-0（分配）.xlsx");
         assert_eq!(names[9], "10-9（分配）.xlsx");
-        let names = plan_file_names("{关键字}", "表", "S", &["CON".into(), "con".into()], none).unwrap();
+        let names =
+            plan_file_names("{关键字}", "表", "S", &["CON".into(), "con".into()], none).unwrap();
         assert_eq!(names, ["_CON.xlsx", "_con_2.xlsx"]);
-        assert!(validate_name_template("").unwrap_err().to_string().contains("不能为空"));
-        assert!(validate_name_template("{文件名}").unwrap_err().to_string().contains("必须包含"));
-        assert!(validate_name_template("{关键词}").unwrap_err().to_string().contains("未知占位符"));
-        assert!(validate_name_template("{关键字").unwrap_err().to_string().contains("花括号"));
+        assert!(validate_name_template("")
+            .unwrap_err()
+            .to_string()
+            .contains("不能为空"));
+        assert!(validate_name_template("{文件名}")
+            .unwrap_err()
+            .to_string()
+            .contains("必须包含"));
+        assert!(validate_name_template("{关键词}")
+            .unwrap_err()
+            .to_string()
+            .contains("未知占位符"));
+        assert!(validate_name_template("{关键字")
+            .unwrap_err()
+            .to_string()
+            .contains("花括号"));
     }
 
     #[test]
