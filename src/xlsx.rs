@@ -1,7 +1,7 @@
 //! Read and write xlsx packages.
 //!
 //! Cells keep their original style indexes and the workbook keeps the original `styles.xml`,
-//! shared strings and theme, so fonts, borders, fills, number formats and rich text survive.
+//! theme and the shared string entries used by the output, including their rich text.
 //! What changes is the sheet grid: kept rows or columns are renumbered and formulas,
 //! merges, print settings, filters, names and comments follow them.
 
@@ -57,7 +57,10 @@ enum CellPayload {
     Empty,
     Bool(bool),
     Error(String),
-    SharedString(usize),
+    SharedString {
+        index: usize,
+        element: std::ops::Range<usize>,
+    },
     InlineStr(String),
     Str(String),
     IsoDate(String),
@@ -190,8 +193,7 @@ pub struct Book {
     pub sheets: Vec<Sheet>,
     pub defined_names: Vec<DefinedName>,
     styles_xml: Vec<u8>,
-    shared_strings_xml: Option<Vec<u8>>,
-    shared_strings: Vec<String>,
+    shared_strings: Option<SharedStrings>,
     theme: Option<(String, Vec<u8>)>,
     core_xml: Option<Vec<u8>>,
     xf_num_fmt: Vec<u32>,
@@ -248,11 +250,11 @@ impl Book {
             CellPayload::Empty => ExcelValue::Empty,
             CellPayload::Bool(value) => ExcelValue::Bool(*value),
             CellPayload::Error(err) => ExcelValue::Error(err.clone()),
-            CellPayload::SharedString(index) => self
+            CellPayload::SharedString { index, .. } => self
                 .shared_strings
-                .get(*index)
-                .cloned()
-                .map(ExcelValue::Text)
+                .as_ref()
+                .and_then(|table| table.items.get(*index))
+                .map(|item| ExcelValue::Text(item.text.clone()))
                 .unwrap_or(ExcelValue::Empty),
             CellPayload::InlineStr(text) | CellPayload::Str(text) => {
                 if text.is_empty() {
@@ -452,14 +454,12 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Book> {
         .unwrap_or_else(|| minimal_styles().into_bytes());
     let (xf_num_fmt, custom_formats) = parse_style_formats(&to_text(&styles_xml)?);
     let sst_target = rel_target(&rels, NS_REL_SST);
-    let shared_strings_xml = sst_target
+    let shared_strings = sst_target
         .as_deref()
         .map(|target| resolve_target(&workbook_path, target))
-        .and_then(|path| parts.get(&path).cloned());
-    let shared_strings = shared_strings_xml
-        .as_ref()
-        .map(|bytes| parse_shared_strings(&to_text(bytes).unwrap_or_default()))
-        .unwrap_or_default();
+        .and_then(|path| parts.get(&path))
+        .map(|bytes| parse_shared_strings(&to_text(bytes)?))
+        .transpose()?;
     let theme = rel_target(&rels, NS_REL_THEME).and_then(|target| {
         let path = resolve_target(&workbook_path, &target);
         parts.get(&path).map(|bytes| (path, bytes.clone()))
@@ -496,7 +496,6 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Book> {
         sheets,
         defined_names,
         styles_xml,
-        shared_strings_xml,
         shared_strings,
         theme,
         core_xml,
@@ -569,6 +568,7 @@ pub fn build_one_file_with_index(
         leading,
         trailing,
     );
+    let mut strings = OutputStrings::default();
     let built = build_one(
         book,
         sheet,
@@ -578,9 +578,10 @@ pub fn build_one_file_with_index(
         &sheet.name,
         false,
         true,
+        &mut strings,
     )?;
     let warnings = warning_lines(&built.ref_cells, &built.title, false, label);
-    let bytes = package(book, &[built])?;
+    let bytes = package(book, &[built], &strings)?;
     Ok((bytes, warnings))
 }
 
@@ -604,6 +605,7 @@ pub fn build_combined_file(
     );
     let total = groups.len() as u32;
     let mut built = Vec::new();
+    let mut strings = OutputStrings::default();
     for (index, ((group_name, indexes), title)) in groups.iter().zip(titles.iter()).enumerate() {
         if let Some(callback) = on_group.as_mut() {
             callback(index as u32, total, group_name)?;
@@ -627,13 +629,14 @@ pub fn build_combined_file(
             title,
             true,
             index == 0,
+            &mut strings,
         )?);
     }
     let mut warnings = Vec::new();
     for item in &built {
         warnings.extend(warning_lines(&item.ref_cells, &item.title, true, file_name));
     }
-    let bytes = package(book, &built)?;
+    let bytes = package(book, &built, &strings)?;
     Ok((bytes, warnings, titles))
 }
 
@@ -677,6 +680,7 @@ fn build_one(
     title: &str,
     local_names: bool,
     tab_selected: bool,
+    strings: &mut OutputStrings,
 ) -> Result<BuiltSheet> {
     let mut mapper = Mapper::new(included, by_columns, &sheet.name, title);
     let mut placed: PlacedCells = BTreeMap::new();
@@ -695,7 +699,7 @@ fn build_one(
                 }
                 continue;
             }
-            let xml = render_cell(cell, new_row, new_col, &mut mapper, &mut ref_cells)?;
+            let xml = render_cell(cell, new_row, new_col, &mut mapper, &mut ref_cells, strings)?;
             placed.insert((new_row, new_col), (xml, (row, col)));
         }
     }
@@ -707,7 +711,7 @@ fn build_one(
         let anchor_axis = if by_columns { *c1 } else { *r1 };
         if !mapper.mapping.contains_key(&anchor_axis) {
             if let Some(anchor) = sheet.cells.get(&(*r1, *c1)) {
-                let xml = render_cell(anchor, nr1, nc1, &mut mapper, &mut ref_cells)?;
+                let xml = render_cell(anchor, nr1, nc1, &mut mapper, &mut ref_cells, strings)?;
                 placed.insert((nr1, nc1), (xml, (*r1, *c1)));
             }
         }
@@ -791,6 +795,7 @@ fn render_cell(
     col: u32,
     mapper: &mut Mapper,
     ref_cells: &mut Vec<String>,
+    strings: &mut OutputStrings,
 ) -> Result<String> {
     let reference = format!("{}{row}", column_letter(col));
     let mut tag = parse_start_tag(&cell.open);
@@ -821,6 +826,15 @@ fn render_cell(
     }
     if matches!(&cell.payload, CellPayload::Error(err) if err == "#REF!") {
         ref_cells.push(reference);
+    }
+    if let CellPayload::SharedString { index, element } = &cell.payload {
+        let mut inner = cell.inner.clone();
+        let new_index = strings.use_index(*index);
+        inner.replace_range(element.clone(), &format!("<v>{new_index}</v>"));
+        return Ok(format!("{}{inner}</c>", render_start_tag(&tag)));
+    }
+    if matches!(cell.payload, CellPayload::Empty) && attr(&tag.attrs, "t") == Some("s") {
+        remove_attr(&mut tag.attrs, "t");
     }
     if cell.inner.is_empty() {
         tag.self_closing = true;
@@ -1753,15 +1767,17 @@ fn render_sheet_data(placed: &PlacedCells, row_open: &BTreeMap<u32, String>) -> 
     xml
 }
 
-fn package(book: &Book, sheets: &[BuiltSheet]) -> Result<Vec<u8>> {
+fn package(book: &Book, sheets: &[BuiltSheet], strings: &OutputStrings) -> Result<Vec<u8>> {
+    let shared_xml = strings.to_xml(book.shared_strings.as_ref())?;
+    let has_strings = shared_xml.is_some();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     files.push((
         "[Content_Types].xml".into(),
-        content_types(book, sheets).into_bytes(),
+        content_types(book, sheets, has_strings).into_bytes(),
     ));
     files.push(("xl/styles.xml".into(), book.styles_xml.clone()));
-    if let Some(sst) = &book.shared_strings_xml {
-        files.push(("xl/sharedStrings.xml".into(), sst.clone()));
+    if let Some(xml) = shared_xml {
+        files.push(("xl/sharedStrings.xml".into(), xml.into_bytes()));
     }
     if let Some((path, bytes)) = &book.theme {
         files.push((path.clone(), bytes.clone()));
@@ -1807,7 +1823,7 @@ fn package(book: &Book, sheets: &[BuiltSheet]) -> Result<Vec<u8>> {
     ));
     files.push((
         "xl/_rels/workbook.xml.rels".into(),
-        workbook_rels(book, sheets.len()).into_bytes(),
+        workbook_rels(book, sheets.len(), has_strings).into_bytes(),
     ));
     files.push((
         "_rels/.rels".into(),
@@ -1816,13 +1832,13 @@ fn package(book: &Book, sheets: &[BuiltSheet]) -> Result<Vec<u8>> {
     zip_store(&files)
 }
 
-fn content_types(book: &Book, sheets: &[BuiltSheet]) -> String {
+fn content_types(book: &Book, sheets: &[BuiltSheet], has_strings: bool) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>",
     );
     xml.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
     xml.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
-    if book.shared_strings_xml.is_some() {
+    if has_strings {
         xml.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
     }
     if let Some((path, _)) = &book.theme {
@@ -1940,7 +1956,7 @@ fn workbook_xml(book: &Book, sheets: &[BuiltSheet], names: &[DefinedName]) -> St
     xml
 }
 
-fn workbook_rels(book: &Book, sheet_count: usize) -> String {
+fn workbook_rels(book: &Book, sheet_count: usize, has_strings: bool) -> String {
     let mut rels = Vec::new();
     for index in 0..sheet_count {
         rels.push(format!(
@@ -1954,7 +1970,7 @@ fn workbook_rels(book: &Book, sheet_count: usize) -> String {
         "<Relationship Id=\"rId{next}\" Type=\"{NS_REL_STYLES}\" Target=\"styles.xml\"/>"
     ));
     next += 1;
-    if book.shared_strings_xml.is_some() {
+    if has_strings {
         rels.push(format!(
             "<Relationship Id=\"rId{next}\" Type=\"{NS_REL_SST}\" Target=\"sharedStrings.xml\"/>"
         ));
@@ -2172,15 +2188,81 @@ fn parse_style_formats(xml: &str) -> (Vec<u32>, HashMap<u32, String>) {
     (xfs, custom)
 }
 
-fn parse_shared_strings(xml: &str) -> Vec<String> {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return Vec::new();
-    };
-    doc.root_element()
+#[derive(Clone, Debug)]
+struct SharedStringItem {
+    text: String,
+    xml: String,
+}
+
+#[derive(Clone, Debug)]
+struct SharedStrings {
+    root: StartTag,
+    items: Vec<SharedStringItem>,
+}
+
+fn parse_shared_strings(xml: &str) -> Result<SharedStrings> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let raw = node_slice(xml, root);
+    let end = find_tag_end(raw).ok_or_else(|| Error::msg("共享字符串表缺少起始标签。"))?;
+    let items = root
         .children()
-        .filter(|node| node.is_element() && node.tag_name().name() == "si")
-        .map(shared_text)
-        .collect()
+        .filter(|node| {
+            node.has_tag_name("si") && node.tag_name().namespace() == root.tag_name().namespace()
+        })
+        .map(|node| SharedStringItem {
+            text: shared_text(node),
+            xml: node_slice(xml, node).to_string(),
+        })
+        .collect();
+    Ok(SharedStrings {
+        root: parse_start_tag(&raw[..=end]),
+        items,
+    })
+}
+
+#[derive(Default)]
+struct OutputStrings {
+    by_source: HashMap<usize, usize>,
+    source_indices: Vec<usize>,
+    count: usize,
+}
+
+impl OutputStrings {
+    fn use_index(&mut self, index: usize) -> usize {
+        self.count += 1;
+        *self.by_source.entry(index).or_insert_with(|| {
+            let new_index = self.source_indices.len();
+            self.source_indices.push(index);
+            new_index
+        })
+    }
+
+    fn to_xml(&self, source: Option<&SharedStrings>) -> Result<Option<String>> {
+        if self.source_indices.is_empty() {
+            return Ok(None);
+        }
+        let source = source.ok_or_else(|| Error::msg("工作簿缺少引用的共享字符串表。"))?;
+        // Keep root namespace declarations and exact rich-text runs, but only for retained cells.
+        let mut root = source.root.clone();
+        root.self_closing = false;
+        set_attr(&mut root.attrs, "count", self.count.to_string());
+        set_attr(
+            &mut root.attrs,
+            "uniqueCount",
+            self.source_indices.len().to_string(),
+        );
+        let mut xml = render_start_tag(&root);
+        for index in &self.source_indices {
+            let entry = source
+                .items
+                .get(*index)
+                .ok_or_else(|| Error::msg(format!("共享字符串索引 {index} 超出范围。")))?;
+            xml.push_str(&entry.xml);
+        }
+        xml.push_str(&format!("</{}>", root.name));
+        Ok(Some(xml))
+    }
 }
 
 fn shared_text(node: Node) -> String {
@@ -2301,7 +2383,7 @@ fn parse_sheet(xml: &str, name: String, state: String, index: u32) -> Result<She
                 sheet.cols = parse_cols(child);
                 sheet.cols_raw = Some(raw);
             }
-            "sheetData" => parse_rows(&mut sheet, child, xml),
+            "sheetData" => parse_rows(&mut sheet, child, xml)?,
             "mergeCells" => {
                 for merge in child.children().filter(|node| node.is_element()) {
                     if let Some(refer) = merge.attribute("ref") {
@@ -2418,7 +2500,7 @@ fn qualified_attr(attr: roxmltree::Attribute) -> String {
     attr.name().to_string()
 }
 
-fn parse_rows(sheet: &mut Sheet, node: Node, xml: &str) {
+fn parse_rows(sheet: &mut Sheet, node: Node, xml: &str) -> Result<()> {
     let mut last_row = 0u32;
     for row in node
         .children()
@@ -2454,7 +2536,7 @@ fn parse_rows(sheet: &mut Sheet, node: Node, xml: &str) {
             last_row = last_row.max(cell_row);
             next_col = col + 1;
             let style = cell.attribute("s").and_then(|text| text.parse().ok());
-            let (formula, payload) = parse_cell_parts(cell);
+            let (formula, payload) = parse_cell_parts(cell, cell.range().start + open.len())?;
             sheet.cells.insert(
                 (cell_row, col),
                 Cell {
@@ -2467,12 +2549,14 @@ fn parse_rows(sheet: &mut Sheet, node: Node, xml: &str) {
             );
         }
     }
+    Ok(())
 }
 
-fn parse_cell_parts(cell: Node) -> (Option<FormulaKind>, CellPayload) {
+fn parse_cell_parts(cell: Node, inner_start: usize) -> Result<(Option<FormulaKind>, CellPayload)> {
     let kind = cell.attribute("t").unwrap_or("");
     let mut formula = None;
     let mut value_text: Option<String> = None;
+    let mut shared_index = None;
     let mut inline_text: Option<String> = None;
     for child in cell.children().filter(|node| node.is_element()) {
         match child.tag_name().name() {
@@ -2492,7 +2576,19 @@ fn parse_cell_parts(cell: Node) -> (Option<FormulaKind>, CellPayload) {
                 });
             }
             "v" => {
-                value_text = Some(collect_direct_text(child));
+                let text = collect_direct_text(child);
+                if kind == "s" && !text.trim().is_empty() {
+                    let index = text
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| Error::msg(format!("无效的共享字符串索引：{text}。")))?;
+                    let range = child.range();
+                    shared_index = Some(CellPayload::SharedString {
+                        index,
+                        element: (range.start - inner_start)..(range.end - inner_start),
+                    });
+                }
+                value_text = Some(text);
             }
             "is" => {
                 inline_text = Some(shared_text(child));
@@ -2506,10 +2602,7 @@ fn parse_cell_parts(cell: Node) -> (Option<FormulaKind>, CellPayload) {
             None => CellPayload::Empty,
         },
         "e" => CellPayload::Error(value_text.unwrap_or_else(|| "#N/A".into())),
-        "s" => value_text
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(CellPayload::SharedString)
-            .unwrap_or(CellPayload::Empty),
+        "s" => shared_index.unwrap_or(CellPayload::Empty),
         "inlineStr" => inline_text
             .filter(|s| !s.is_empty())
             .map(CellPayload::InlineStr)
@@ -2527,7 +2620,7 @@ fn parse_cell_parts(cell: Node) -> (Option<FormulaKind>, CellPayload) {
             .map(CellPayload::Number)
             .unwrap_or(CellPayload::Empty),
     };
-    (formula, payload)
+    Ok((formula, payload))
 }
 
 fn expand_shared(sheet: &mut Sheet) {
@@ -3108,6 +3201,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_strings_are_scoped_to_each_output_and_keep_rich_text() {
+        let mut book = sample_book();
+        let table = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="99" uniqueCount="99">
+            <si><t>Only on another sheet</t></si><si><t>Only in group B</t></si>
+            <si><r><rPr><b/></rPr><t xml:space="preserve"> Rich </t></r><r><t>A</t></r></si>
+            <si><t>Header</t></si><si><t>Only in group C</t></si></sst>"#;
+        book.shared_strings = Some(parse_shared_strings(table).unwrap());
+        let sheet_xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="s"><v>3</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>2</v></c></row>
+            <row r="3"><c r="A3" t="s"><v>1</v></c></row>
+            <row r="4"><c r="A4" t="s"><v>4</v></c></row>
+            <row r="5"><c r="A5"><v>42</v></c></row>
+            </sheetData></worksheet>"#;
+        let sheet = parse_sheet(sheet_xml, "Data".into(), "visible".into(), 0).unwrap();
+        let (one, _) = build_one_file(&book, &sheet, &[2], 1, 0, false, "A").unwrap();
+        let (combined, _, _) = build_combined_file(
+            &book,
+            &sheet,
+            &[("A".into(), vec![2]), ("B".into(), vec![3])],
+            1,
+            0,
+            false,
+            "A and B",
+            None,
+        )
+        .unwrap();
+        for (bytes, count, unique, include_b) in
+            [(&one, "3", "2", false), (&combined, "5", "3", true)]
+        {
+            assert_valid_ooxml(bytes);
+            let parts = unzip(bytes).unwrap();
+            let xml = std::str::from_utf8(&parts["xl/sharedStrings.xml"]).unwrap();
+            let table = roxmltree::Document::parse(xml).unwrap();
+            assert_eq!(table.root_element().attribute("count"), Some(count));
+            assert_eq!(table.root_element().attribute("uniqueCount"), Some(unique));
+            assert!(!xml.contains("Only on another sheet"));
+            assert!(!xml.contains("Only in group C"));
+            assert_eq!(xml.contains("Only in group B"), include_b);
+            assert!(xml.contains(r#"<rPr><b/></rPr><t xml:space="preserve"> Rich </t>"#));
+            let result = load_bytes(bytes).unwrap();
+            let first = result.sheet(None).unwrap();
+            for (row, column, expected) in [(1, 1, "Header"), (2, 1, " Rich A"), (2, 2, " Rich A")]
+            {
+                assert_eq!(
+                    result.cell_value(first, row, column),
+                    ExcelValue::Text(expected.into())
+                );
+            }
+            if include_b {
+                let second = result.sheet(Some("B")).unwrap();
+                assert_eq!(
+                    result.cell_value(second, 1, 1),
+                    ExcelValue::Text("Header".into())
+                );
+                assert_eq!(
+                    result.cell_value(second, 2, 1),
+                    ExcelValue::Text("Only in group B".into())
+                );
+            }
+        }
+        let (numeric, _) = build_one_file(&book, &sheet, &[5], 0, 0, false, "numeric").unwrap();
+        assert_valid_ooxml(&numeric);
+        let numeric_parts = unzip(&numeric).unwrap();
+        assert!(!numeric_parts.contains_key("xl/sharedStrings.xml"));
+        assert_eq!(load_bytes(&numeric).unwrap().sheets.len(), 1);
     }
 
     #[test]
