@@ -51,9 +51,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-      - name: Build macOS executable
-        run: cargo build --release --locked
+      - name: Build macOS executable and .app bundle
+        run: ./scripts/build_macos_app.sh
       - uses: actions/upload-artifact@v4
         with:
           name: excel-splitter-macos
-          path: target/release/excel-splitter
+          path: |
+            target/release/excel-splitter
+            dist/*-macOS-app.zip
