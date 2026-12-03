@@ -29,6 +29,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 const SUPPORTED_EXTS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm", "xls", "et"];
+const SHORTCUT_OPEN: &str = if cfg!(target_os = "macos") {
+    "⌘O"
+} else {
+    "Ctrl+O"
+};
+const SHORTCUT_START: &str = if cfg!(target_os = "macos") {
+    "⌘Enter"
+} else {
+    "Ctrl+Enter"
+};
 const PLACEHOLDERS: &[(&str, &str)] = &[
     ("{文件名}", "源文件名（不含扩展名）"),
     ("{关键字}", "当前分组的关键字"),
@@ -1089,7 +1099,7 @@ impl App {
                         self.set_input(PathBuf::from(self.input.trim()));
                     }
                     if soft_button(ui, "选择文件", !self.splitting)
-                        .on_hover_text("打开 Excel 文件（Ctrl+O）")
+                        .on_hover_text(format!("打开 Excel 文件（{SHORTCUT_OPEN}）"))
                         .clicked()
                     {
                         self.choose_input();
@@ -2266,7 +2276,9 @@ impl App {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("点击下方按钮选择文件，或直接将文件拖拽到此窗口（Ctrl+O）")
+                        RichText::new(format!(
+                            "点击下方按钮选择文件，或直接将文件拖拽到此窗口（{SHORTCUT_OPEN}）"
+                        ))
                             .font(body(12.5))
                             .color(PAL.muted),
                     );
@@ -2769,7 +2781,7 @@ impl App {
                     } else {
                         let ready = self.is_ready();
                         if primary_cta_button(ui, "开始拆分", ready)
-                            .on_hover_text("开始执行拆分（Ctrl+Enter）")
+                            .on_hover_text(format!("开始执行拆分（{SHORTCUT_START}）"))
                             .clicked()
                         {
                             self.start_split();
@@ -2828,9 +2840,9 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         for (k, desc) in [
-                            ("Ctrl+O", "打开文件"),
+                            (SHORTCUT_OPEN, "打开文件"),
                             ("F5", "重新读取"),
-                            ("Ctrl+Enter", "开始拆分"),
+                            (SHORTCUT_START, "开始拆分"),
                             ("Esc", "关闭弹窗 / 取消拆分"),
                         ] {
                             badge_pill(ui, &format!("{k}  {desc}"), PAL.text_2, PAL.subtle);

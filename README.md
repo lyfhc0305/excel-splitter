@@ -96,7 +96,14 @@ excel-splitter --input "分配表.xlsx" --header-rows 3 --key-column 7 --single-
 cargo build --release
 ```
 
-生成的文件是 `target/release/excel-splitter`（Windows 上为 `excel-splitter.exe`）。Linux 上编译界面需要 `pkg-config`、GTK 3 和 xkbcommon 的开发包。Windows 目标会静态链接 C 运行库，不需要另装 VC++ 运行库。macOS 使用系统自带的窗口框架。
+生成的文件是 `target/release/excel-splitter`（Windows 上为 `excel-splitter.exe`）。在 macOS 上如需打包为可直接双击且带图标的原生 `.app` 应用包（无 Terminal 黑框），可运行：
+
+```bash
+./scripts/build_macos_app.sh
+# 产物：dist/Excel 拆表工具.app 与 dist/excel-splitter-v*-macOS-app.zip
+```
+
+Linux 上编译界面需要 `pkg-config`、GTK 3 和 xkbcommon 的开发包。Windows 目标会静态链接 C 运行库，不需要另装 VC++ 运行库。macOS 使用系统自带的窗口框架。
 
 中文界面使用随程序打包的 Droid Sans Fallback 字体，不依赖系统里某一种中文字体文件。
 
