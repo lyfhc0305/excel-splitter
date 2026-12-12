@@ -22,6 +22,8 @@ use eframe::egui::{
     Order, Rect, RichText, Sense, Stroke, StrokeKind, TextWrapMode, Ui,
 };
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -57,26 +59,35 @@ enum StatusTone {
     Error,
 }
 
+/// Identifies the loaded workbook and the precise rules used for a preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewSpec {
+    path: PathBuf,
+    source_id: u64,
+    sheet: String,
+    by_columns: bool,
+    leading: u32,
+    key: u32,
+    trailing: u32,
+}
+
 enum Job {
     Load {
         path: PathBuf,
-        force: bool,
         generation: u64,
     },
     DetectHeader {
         generation: u64,
+        source_id: u64,
         sheet: String,
     },
     Preview {
         generation: u64,
-        sheet: String,
-        by_columns: bool,
-        leading: u32,
-        key: u32,
-        trailing: u32,
+        spec: PreviewSpec,
     },
     Split {
         request: SplitRequest,
+        source_id: u64,
         generation: u64,
         cancel: Arc<AtomicBool>,
     },
@@ -98,7 +109,11 @@ enum Outcome {
     },
     Preview {
         generation: u64,
-        preview: Preview,
+        spec: PreviewSpec,
+        preview: Arc<Preview>,
+    },
+    SourceChanged {
+        generation: u64,
     },
     Split {
         generation: u64,
@@ -112,32 +127,67 @@ enum Outcome {
     },
 }
 
-struct Cache {
-    key: Option<(PathBuf, u128, u64)>,
-    book: Option<Arc<Book>>,
+/// A load is the only operation that may replace the worker's workbook.
+/// Preview and split must both use this exact snapshot, even after a save in Excel.
+struct Source {
+    id: u64,
+    path: PathBuf,
+    version: FileVersion,
+    book: Book,
 }
 
-impl Cache {
-    fn get(&mut self, path: &Path, force: bool) -> Result<Arc<Book>, String> {
-        let meta = path
-            .metadata()
-            .map_err(|_| format!("找不到输入文件：{}", path.display()))?;
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let key = (path.to_path_buf(), modified, meta.len());
-        if !force && self.key.as_ref() == Some(&key) {
-            if let Some(book) = &self.book {
-                return Ok(Arc::clone(book));
-            }
+#[derive(PartialEq, Eq)]
+struct FileVersion {
+    modified: Option<SystemTime>,
+    len: u64,
+    digest: u64,
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let mut remaining = meta.len();
+        // Some volumes have coarse timestamps. Compare contents as well,
+        // without holding a second copy of the workbook in memory.
+        let mut hash = DefaultHasher::new();
+        let mut buf = [0; 64 * 1024];
+        while remaining > 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
+            hash.write(&buf[..n]);
+            remaining -= n as u64;
         }
-        let book = Arc::new(load_for_split(path).map_err(|err| err.to_string())?);
-        self.key = Some(key);
-        self.book = Some(Arc::clone(&book));
-        Ok(book)
+        Ok(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            digest: hash.finish(),
+        })
+    }
+}
+
+impl Source {
+    fn load(id: u64, path: PathBuf) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("找不到输入文件：{}", path.display()));
+        }
+        let version = FileVersion::read(&path)
+            .map_err(|err| format!("无法读取输入文件 {}：{err}", path.display()))?;
+        let book = load_for_split(&path).map_err(|err| err.to_string())?;
+        let source = Self {
+            id,
+            path,
+            version,
+            book,
+        };
+        if !source.unchanged() {
+            return Err("读取期间源文件已更改，请重新读取。".into());
+        }
+        Ok(source)
+    }
+
+    fn unchanged(&self) -> bool {
+        FileVersion::read(&self.path).is_ok_and(|v| v == self.version)
     }
 }
 
@@ -169,7 +219,8 @@ pub fn run() -> eframe::Result<()> {
 struct App {
     settings_path: PathBuf,
     input: String,
-    loaded_path: String,
+    source_id: Option<u64>,
+    preview_spec: Option<PreviewSpec>,
     output: String,
     output_auto: bool,
     sheets: Vec<String>,
@@ -184,7 +235,7 @@ struct App {
     single: bool,
     template: String,
     last_dir: String,
-    preview: Option<Preview>,
+    preview: Option<Arc<Preview>>,
     preview_col_widths: Vec<f32>,
     preview_scroll_x: f32,
     excluded: HashSet<String>,
@@ -221,10 +272,21 @@ impl App {
         let progress = Arc::new(std::sync::Mutex::new(None));
         let progress_worker = Arc::clone(&progress);
         std::thread::spawn(move || worker(job_rx, result_tx, progress_worker));
+        Self::with_worker(path, settings, job_tx, result_rx, progress)
+    }
+
+    fn with_worker(
+        path: PathBuf,
+        settings: Settings,
+        job_tx: Sender<Job>,
+        result_rx: Receiver<Outcome>,
+        progress: ProgressSlot,
+    ) -> Self {
         Self {
             settings_path: path,
             input: String::new(),
-            loaded_path: String::new(),
+            source_id: None,
+            preview_spec: None,
             output: String::new(),
             output_auto: true,
             sheets: Vec::new(),
@@ -315,6 +377,29 @@ impl App {
         }
     }
 
+    fn invalidate_preview(&mut self) {
+        // Advance immediately, before any debounce delay or parameter validation.
+        // A late result from the previous job can no longer re-enable splitting.
+        self.generation += 1;
+        self.busy = false;
+        self.preview_at = None;
+        self.preview = None;
+        self.preview_spec = None;
+        self.preview_col_widths.clear();
+        self.plan_dirty = true;
+    }
+
+    fn invalidate_source(&mut self) {
+        self.invalidate_preview();
+        self.source_id = None;
+        self.sheets.clear();
+        self.excluded.clear();
+        self.group_filter.clear();
+        self.preview_scroll_x = 0.0;
+        self.sheet_dims = None;
+        self.auto_header_note = None;
+    }
+
     fn set_input(&mut self, path: PathBuf) {
         self.last_dir = path
             .parent()
@@ -325,23 +410,12 @@ impl App {
             self.output = auto.display().to_string();
             self.output_auto = true;
         }
-        let path_str = path.display().to_string();
-        self.input = path_str.clone();
-        self.loaded_path = path_str;
-        self.excluded.clear();
-        self.group_filter.clear();
-        self.preview = None;
-        self.preview_col_widths.clear();
-        self.preview_scroll_x = 0.0;
-        self.sheet_dims = None;
-        self.auto_header_note = None;
-        self.plan_dirty = true;
-        self.generation += 1;
+        self.invalidate_source();
+        self.input = path.display().to_string();
         self.busy = true;
         self.set_status("正在读取工作簿……", StatusTone::Busy);
         let _ = self.job_tx.send(Job::Load {
             path,
-            force: true,
             generation: self.generation,
         });
     }
@@ -389,15 +463,18 @@ impl App {
     }
 
     fn request_detect_header(&mut self) {
-        if self.input.is_empty() || self.sheet.is_empty() || self.splitting {
+        let Some(source_id) = self.source_id else {
+            return;
+        };
+        if self.sheet.is_empty() || self.splitting {
             return;
         }
-        self.preview_at = None;
-        self.generation += 1;
+        self.invalidate_preview();
         self.busy = true;
         self.set_status("正在自动识别表头行数……", StatusTone::Busy);
         let _ = self.job_tx.send(Job::DetectHeader {
             generation: self.generation,
+            source_id,
             sheet: self.sheet.clone(),
         });
     }
@@ -420,33 +497,42 @@ impl App {
     }
 
     fn queue_preview(&mut self) {
-        if self.input.is_empty() || self.sheet.is_empty() || self.splitting {
+        if self.source_id.is_none() || self.sheet.is_empty() || self.splitting {
             return;
         }
+        self.invalidate_preview();
+        self.busy = true;
+        self.set_status("正在更新预览……", StatusTone::Busy);
         self.preview_at = Some(Instant::now() + Duration::from_millis(260));
     }
 
-    fn send_preview(&mut self) {
-        self.preview_at = None;
-        let Some((leading, trailing, key)) = self.numbers() else {
-            self.set_status(
-                "拆分参数必须填写非负整数（关键列/行须 ≥ 1）。",
-                StatusTone::Error,
-            );
-            self.preview = None;
-            self.plan_dirty = true;
-            return;
-        };
-        self.generation += 1;
-        self.busy = true;
-        self.set_status("正在生成预览……", StatusTone::Busy);
-        let _ = self.job_tx.send(Job::Preview {
-            generation: self.generation,
+    fn current_spec(&self) -> Option<PreviewSpec> {
+        let (leading, trailing, key) = self.numbers()?;
+        Some(PreviewSpec {
+            path: PathBuf::from(&self.input),
+            source_id: self.source_id?,
             sheet: self.sheet.clone(),
             by_columns: self.mode_row,
             leading,
             key,
             trailing,
+        })
+    }
+
+    fn send_preview(&mut self) {
+        self.invalidate_preview();
+        let Some(spec) = self.current_spec() else {
+            self.set_status(
+                "拆分参数必须填写非负整数（关键列/行须 ≥ 1）。",
+                StatusTone::Error,
+            );
+            return;
+        };
+        self.busy = true;
+        self.set_status("正在生成预览……", StatusTone::Busy);
+        let _ = self.job_tx.send(Job::Preview {
+            generation: self.generation,
+            spec,
         });
     }
 
@@ -482,13 +568,21 @@ impl App {
             && !self.busy
             && !self.input.trim().is_empty()
             && self.naming_error.is_none()
-            && self.preview.is_some()
-            && !self.selected_names().is_empty()
+            && self.preview_at.is_none()
+            && self.preview_spec.is_some()
+            && self.preview_spec == self.current_spec()
+            && self.preview.as_ref().is_some_and(|preview| {
+                preview
+                    .split_objects
+                    .iter()
+                    .any(|(name, _)| !self.excluded.contains(name))
+            })
     }
 
     fn refresh_plan(&mut self) {
         let Some(preview) = &self.preview else {
             self.plan_text.clear();
+            self.workbook_name.clear();
             self.planned_map.clear();
             if self.single {
                 self.naming_error = None;
@@ -551,49 +645,13 @@ impl App {
     }
 
     fn start_split(&mut self) {
-        if self.splitting {
+        if !self.is_ready() {
             return;
         }
-        if self.input.trim().is_empty() {
-            self.dialog = Some((
-                "缺少文件".into(),
-                "请先选择待拆分的 Excel 文件。".into(),
-                ModalTone::Warning,
-            ));
-            return;
-        }
-        let Some((leading, trailing, key)) = self.numbers() else {
-            self.dialog = Some((
-                "参数错误".into(),
-                "固定行列数和关键行列序号必须是整数。".into(),
-                ModalTone::Warning,
-            ));
+        let Some(spec) = self.preview_spec.clone() else {
             return;
         };
-        if !self.single {
-            if let Err(err) = validate_name_template(&self.template) {
-                self.dialog = Some((
-                    "文件命名规则有误".into(),
-                    err.to_string(),
-                    ModalTone::Warning,
-                ));
-                return;
-            }
-        }
-        let selected = self.selected_names();
-        if self.preview.is_some() && selected.is_empty() {
-            self.dialog = Some((
-                "未选择拆分对象".into(),
-                "请至少勾选一个拆分对象。".into(),
-                ModalTone::Warning,
-            ));
-            return;
-        }
-        let groups = if self.excluded.is_empty() {
-            None
-        } else {
-            Some(selected)
-        };
+        let groups = (!self.excluded.is_empty()).then(|| self.selected_names());
         self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
@@ -607,13 +665,14 @@ impl App {
         let _ = self.job_tx.send(Job::Split {
             generation: self.generation,
             cancel,
+            source_id: spec.source_id,
             request: SplitRequest {
-                input: PathBuf::from(&self.input),
-                sheet: Some(self.sheet.clone()).filter(|text| !text.is_empty()),
-                by_columns: self.mode_row,
-                leading,
-                key,
-                trailing,
+                input: spec.path,
+                sheet: Some(spec.sheet),
+                by_columns: spec.by_columns,
+                leading: spec.leading,
+                key: spec.key,
+                trailing: spec.trailing,
                 output_dir: Some(PathBuf::from(self.output.trim()))
                     .filter(|path| !path.as_os_str().is_empty()),
                 groups,
@@ -668,6 +727,7 @@ impl App {
                     detected_header_rows,
                 } if generation == self.generation => {
                     self.busy = false;
+                    self.source_id = Some(generation);
                     self.sheets = sheets;
                     let picked_first = !self.sheets.iter().any(|name| name == &self.sheet);
                     if picked_first {
@@ -702,9 +762,15 @@ impl App {
                 }
                 Outcome::Preview {
                     generation,
+                    spec,
                     preview,
                 } if generation == self.generation => {
                     self.busy = false;
+                    if self.current_spec().as_ref() != Some(&spec) {
+                        self.queue_preview();
+                        continue;
+                    }
+                    self.preview_spec = Some(spec);
                     self.sheet_dims = Some((preview.max_row, preview.max_column));
                     let names: HashSet<String> = preview
                         .split_objects
@@ -795,6 +861,15 @@ impl App {
                         self.ask_open = parent;
                     }
                 }
+                Outcome::SourceChanged { generation } if generation == self.generation => {
+                    self.splitting = false;
+                    self.split_generation = None;
+                    self.invalidate_source();
+                    let message =
+                        "源文件已更改或无法读取。请按 F5 重新读取，确认预览和分组后再拆分。";
+                    self.set_status(message, StatusTone::Warning);
+                    self.dialog = Some(("需要重新读取".into(), message.into(), ModalTone::Warning));
+                }
                 Outcome::Failed {
                     generation,
                     message,
@@ -813,9 +888,7 @@ impl App {
                             self.dialog = Some(("拆分失败".into(), message, ModalTone::Danger));
                         } else {
                             self.set_status(format!("读取失败：{message}"), StatusTone::Error);
-                            self.preview = None;
-                            self.preview_col_widths.clear();
-                            self.plan_dirty = true;
+                            self.invalidate_preview();
                             self.dialog = Some(("读取失败".into(), message, ModalTone::Danger));
                         }
                     }
@@ -904,7 +977,7 @@ impl App {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let mut open = false;
         let mut reload = false;
         let mut start = false;
@@ -918,20 +991,20 @@ impl App {
         if esc {
             if self.help {
                 self.help = false;
-                return;
+                return false;
             }
             if self.dialog.is_some() {
                 self.dialog = None;
                 self.ask_open = None;
-                return;
+                return false;
             }
             if self.splitting {
                 self.cancel_split();
-                return;
+                return false;
             }
         }
         if self.help || self.dialog.is_some() {
-            return;
+            return false;
         }
         if open && !self.splitting {
             self.choose_input();
@@ -939,16 +1012,14 @@ impl App {
         if reload && !self.splitting && !self.input.trim().is_empty() {
             self.set_input(PathBuf::from(self.input.trim()));
         }
-        if start && self.is_ready() {
-            self.start_split();
-        }
+        start
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
-        self.shortcuts(ctx);
+        let mut start = self.shortcuts(ctx);
         self.handle_drag_and_drop(ctx);
 
         // Top App Bar (54px white surface + 1px bottom border)
@@ -986,7 +1057,7 @@ impl eframe::App for App {
                     rect.top(),
                     Stroke::new(1.0_f32, PAL.border),
                 );
-                self.status_bar(ui);
+                self.status_bar(ui, &mut start);
             });
 
         // Left Configuration Sidebar (328px on #F1F5F9 canvas)
@@ -1037,6 +1108,14 @@ impl eframe::App for App {
         if self.plan_dirty {
             self.plan_dirty = false;
             self.refresh_plan();
+        }
+        // A paste and the start shortcut can arrive in the same frame.
+        if start && !self.splitting {
+            if self.source_id.is_none() && !self.busy && !self.input.trim().is_empty() {
+                self.set_input(PathBuf::from(self.input.trim()));
+            } else {
+                self.start_split();
+            }
         }
         self.dialogs(ctx);
     }
@@ -1112,7 +1191,9 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 10.0;
         self.card_source(ui);
-        self.card_rules(ui);
+        ui.add_enabled_ui(self.source_id.is_some() || !self.busy, |ui| {
+            self.card_rules(ui)
+        });
         self.card_output(ui);
         ui.add_space(4.0);
     }
@@ -1141,11 +1222,14 @@ impl App {
                             .hint_text("选择或拖入 Excel 文件…")
                             .font(body(12.5)),
                     );
+                    if resp.changed() {
+                        self.invalidate_source();
+                        self.set_status("按 Enter 读取源文件并生成预览。", StatusTone::Idle);
+                    }
                     let enter_pressed =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let focus_left_valid = resp.lost_focus()
-                        && self.input.trim() != self.loaded_path
-                        && Path::new(self.input.trim()).is_file();
+                    let focus_left_valid =
+                        resp.lost_focus() && self.source_id.is_none() && !self.busy;
                     if enter_pressed || focus_left_valid {
                         let path = PathBuf::from(self.input.trim());
                         if path.is_file() {
@@ -1166,7 +1250,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(RichText::new("工作表").font(body(12.5)).color(PAL.text_2));
                 let before = self.sheet.clone();
-                let selected_label = if self.sheet.is_empty() {
+                let selected_label = if self.source_id.is_none() || self.sheet.is_empty() {
                     "请先选择文件"
                 } else {
                     self.sheet.as_str()
@@ -1214,7 +1298,7 @@ impl App {
                 ui.label(RichText::new("拆分规则").font(bold(14.5)).color(PAL.text));
                 if !self.mode_row {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_detect = !self.input.trim().is_empty() && !self.sheet.is_empty();
+                        let can_detect = self.source_id.is_some() && !self.sheet.is_empty();
                         if quiet_button(ui, "自动识别表头", can_detect)
                             .on_hover_text("根据合并标题、多行表头和数据起始行自动推算表头行数")
                             .clicked()
@@ -2279,8 +2363,8 @@ impl App {
                         RichText::new(format!(
                             "点击下方按钮选择文件，或直接将文件拖拽到此窗口（{SHORTCUT_OPEN}）"
                         ))
-                            .font(body(12.5))
-                            .color(PAL.muted),
+                        .font(body(12.5))
+                        .color(PAL.muted),
                     );
                     ui.add_space(10.0);
 
@@ -2392,7 +2476,7 @@ impl App {
             });
 
             ui.add_space(8.0);
-            self.groups_table_body(ui, preview_opt.as_ref());
+            self.groups_table_body(ui, preview_opt.as_deref());
         });
     }
 
@@ -2723,7 +2807,7 @@ impl App {
             });
     }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
+    fn status_bar(&mut self, ui: &mut Ui, start: &mut bool) {
         let full_h = ui.available_height();
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), full_h),
@@ -2784,7 +2868,7 @@ impl App {
                             .on_hover_text(format!("开始执行拆分（{SHORTCUT_START}）"))
                             .clicked()
                         {
-                            self.start_split();
+                            *start = true;
                         }
                         if !self.plan_text.is_empty() {
                             ui.label(
@@ -2992,156 +3076,273 @@ fn estimate_col_widths(preview: &Preview) -> Vec<f32> {
 }
 
 fn worker(jobs: Receiver<Job>, results: Sender<Outcome>, progress: ProgressSlot) {
-    let mut cache = Cache {
-        key: None,
-        book: None,
-    };
-    let mut cached_path: Option<PathBuf> = None;
+    let mut source: Option<Source> = None;
     while let Ok(job) = jobs.recv() {
-        match job {
-            Job::Load {
-                path,
-                force,
+        let generation = match &job {
+            Job::Load { generation, .. }
+            | Job::DetectHeader { generation, .. }
+            | Job::Preview { generation, .. }
+            | Job::Split { generation, .. } => *generation,
+        };
+        let outcome =
+            run_job(job, &mut source, &progress).unwrap_or_else(|message| Outcome::Failed {
                 generation,
-            } => match cache.get(&path, force) {
-                Ok(book) => {
-                    cached_path = Some(path);
-                    let sheet = book.sheet(None);
-                    let (rows, cols, detected_header_rows) = sheet
-                        .map(|item| (item.max_row, item.max_col, detect_header_rows(&book, item)))
-                        .unwrap_or((0, 0, 1));
-                    let _ = results.send(Outcome::Loaded {
-                        generation,
-                        sheets: book.sheet_names(),
-                        rows,
-                        cols,
-                        detected_header_rows,
-                    });
-                }
-                Err(message) => {
-                    let _ = results.send(Outcome::Failed {
-                        generation,
-                        message,
-                    });
-                }
-            },
-            Job::DetectHeader { generation, sheet } => {
-                let Some(path) = cached_path.clone() else {
-                    let _ = results.send(Outcome::Failed {
-                        generation,
-                        message: "请先选择文件。".into(),
-                    });
-                    continue;
-                };
-                match cache.get(&path, false) {
-                    Ok(book) => match book.sheet(Some(&sheet)) {
-                        Ok(found) => {
-                            let header_rows = detect_header_rows(&book, found);
-                            let _ = results.send(Outcome::DetectedHeader {
-                                generation,
-                                rows: found.max_row,
-                                cols: found.max_col,
-                                header_rows,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = results.send(Outcome::Failed {
-                                generation,
-                                message: err.to_string(),
-                            });
-                        }
-                    },
-                    Err(message) => {
-                        let _ = results.send(Outcome::Failed {
-                            generation,
-                            message,
-                        });
-                    }
-                }
-            }
-            Job::Preview {
-                generation,
-                sheet,
-                by_columns,
-                leading,
-                key,
-                trailing,
-            } => {
-                let Some(path) = cached_path.clone() else {
-                    let _ = results.send(Outcome::Failed {
-                        generation,
-                        message: "请先选择文件。".into(),
-                    });
-                    continue;
-                };
-                match cache.get(&path, false) {
-                    Ok(book) => match book.sheet(Some(&sheet)) {
-                        Ok(found) => {
-                            match preview_sheet(&book, found, leading, key, trailing, by_columns) {
-                                Ok(preview) => {
-                                    let _ = results.send(Outcome::Preview {
-                                        generation,
-                                        preview,
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = results.send(Outcome::Failed {
-                                        generation,
-                                        message: err.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let _ = results.send(Outcome::Failed {
-                                generation,
-                                message: err.to_string(),
-                            });
-                        }
-                    },
-                    Err(message) => {
-                        let _ = results.send(Outcome::Failed {
-                            generation,
-                            message,
-                        });
-                    }
-                }
-            }
-            Job::Split {
-                request,
-                generation,
-                cancel,
-            } => match cache.get(&request.input, false) {
-                Ok(book) => {
-                    let mut callback = |done: u32, total: u32, name: Option<&str>| {
-                        if let Ok(mut slot) = progress.lock() {
-                            *slot = Some((done, total, name.map(str::to_string)));
-                        }
-                    };
-                    match split_book(&book, &request, Some(&mut callback), Some(cancel.as_ref())) {
-                        Ok(output) => {
-                            let _ = results.send(Outcome::Split {
-                                generation,
-                                files: output.files,
-                                warnings: output.warnings,
-                                titles: output.sheet_titles,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = results.send(Outcome::Failed {
-                                generation,
-                                message: err.to_string(),
-                            });
-                        }
-                    }
-                }
-                Err(message) => {
-                    let _ = results.send(Outcome::Failed {
-                        generation,
-                        message,
-                    });
-                }
-            },
+                message,
+            });
+        if results.send(outcome).is_err() {
+            break;
         }
+    }
+}
+
+fn run_job(
+    job: Job,
+    source: &mut Option<Source>,
+    progress: &ProgressSlot,
+) -> Result<Outcome, String> {
+    match job {
+        Job::Load { path, generation } => {
+            *source = None;
+            let loaded = Source::load(generation, path)?;
+            let first = loaded.book.sheet(None).map_err(|err| err.to_string())?;
+            let outcome = Outcome::Loaded {
+                generation,
+                sheets: loaded.book.sheet_names(),
+                rows: first.max_row,
+                cols: first.max_col,
+                detected_header_rows: detect_header_rows(&loaded.book, first),
+            };
+            *source = Some(loaded);
+            Ok(outcome)
+        }
+        Job::DetectHeader {
+            generation,
+            source_id,
+            sheet,
+        } => {
+            let Some(source) = source.as_ref().filter(|src| src.id == source_id) else {
+                return Ok(Outcome::SourceChanged { generation });
+            };
+            let book = &source.book;
+            let found = book.sheet(Some(&sheet)).map_err(|err| err.to_string())?;
+            Ok(Outcome::DetectedHeader {
+                generation,
+                rows: found.max_row,
+                cols: found.max_col,
+                header_rows: detect_header_rows(book, found),
+            })
+        }
+        Job::Preview { generation, spec } => {
+            let Some(source) = source
+                .as_ref()
+                .filter(|src| src.id == spec.source_id && src.path == spec.path)
+            else {
+                return Ok(Outcome::SourceChanged { generation });
+            };
+            let book = &source.book;
+            let found = book
+                .sheet(Some(&spec.sheet))
+                .map_err(|err| err.to_string())?;
+            let preview = preview_sheet(
+                book,
+                found,
+                spec.leading,
+                spec.key,
+                spec.trailing,
+                spec.by_columns,
+            )
+            .map_err(|err| err.to_string())?;
+            Ok(Outcome::Preview {
+                generation,
+                spec,
+                preview: Arc::new(preview),
+            })
+        }
+        Job::Split {
+            generation,
+            source_id,
+            request,
+            cancel,
+        } => {
+            let Some(source) = source
+                .as_ref()
+                .filter(|src| src.id == source_id && src.path == request.input && src.unchanged())
+            else {
+                return Ok(Outcome::SourceChanged { generation });
+            };
+            let book = &source.book;
+            let mut callback = |done: u32, total: u32, name: Option<&str>| {
+                if let Ok(mut slot) = progress.lock() {
+                    *slot = Some((done, total, name.map(str::to_string)));
+                }
+            };
+            let output = split_book(book, &request, Some(&mut callback), Some(cancel.as_ref()))
+                .map_err(|err| err.to_string())?;
+            Ok(Outcome::Split {
+                generation,
+                files: output.files,
+                warnings: output.warnings,
+                titles: output.sheet_titles,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview::tests::minimal_xlsx_bytes;
+    use std::fs;
+
+    // Run jobs synchronously to choose exactly when a background result arrives.
+    struct Harness {
+        app: App,
+        jobs: Receiver<Job>,
+        results: Sender<Outcome>,
+        source: Option<Source>,
+        path: PathBuf,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "excel-splitter-gui-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("A.xlsx");
+            let bytes = minimal_xlsx_bytes(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                <sheetData>
+                <row r="1"><c r="A1" t="str"><v>部门</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2"><v>100</v></c></row>
+                <row r="3"><c r="A3" t="str"><v>乙</v></c><c r="B3"><v>200</v></c></row>
+                </sheetData></worksheet>"#,
+            );
+            fs::write(&path, bytes).unwrap();
+            let (job_tx, jobs) = mpsc::channel();
+            let (results, result_rx) = mpsc::channel();
+            let mut app = App::with_worker(
+                dir.join("settings.json"),
+                Settings::default(),
+                job_tx,
+                result_rx,
+                ProgressSlot::default(),
+            );
+            app.set_input(path.clone());
+            let mut harness = Self {
+                app,
+                jobs,
+                results,
+                source: None,
+                path,
+            };
+            harness.process();
+            harness.process();
+            assert!(harness.app.is_ready());
+            harness
+        }
+
+        fn process(&mut self) {
+            let outcome = run_job(
+                self.jobs.try_recv().unwrap(),
+                &mut self.source,
+                &self.app.progress,
+            )
+            .unwrap();
+            self.results.send(outcome).unwrap();
+            self.app.poll(&egui::Context::default());
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn edited_input_and_rules_block_start_even_before_preview_dispatch() {
+        let mut h = Harness::new();
+        h.app.input = h.path.with_file_name("B.xlsx").display().to_string();
+        h.app.start_split();
+        assert!(h.jobs.try_recv().is_err());
+        h.app.input = h.path.display().to_string();
+        h.app.key_column = "2".into();
+        assert!(!h.app.is_ready());
+        h.app.queue_preview();
+        h.app.start_split();
+        assert!(h.jobs.try_recv().is_err());
+        h.app.send_preview();
+        h.process();
+        assert!(h.app.is_ready());
+        assert_eq!(h.app.selected_names(), ["100", "200"]);
+    }
+
+    #[test]
+    fn invalid_parameters_and_reload_discard_pending_and_late_previews() {
+        let mut h = Harness::new();
+        h.app.send_preview();
+        h.app.key_column.clear();
+        h.app.queue_preview();
+        h.app.send_preview(); // Invalid text must also supersede the in-flight job.
+        h.process();
+        assert!(h.app.preview.is_none());
+        assert!(!h.app.busy);
+        h.app.key_column = "1".into();
+        h.app.queue_preview();
+        let prior_id = h.app.source_id;
+        h.app.set_input(h.path.clone());
+        assert!(h.app.preview_at.is_none());
+        assert!(h.app.source_id.is_none());
+        h.app.queue_preview(); // A change while loading cannot supersede Load.
+        h.process();
+        h.process();
+        assert_ne!(prior_id, h.app.source_id);
+        assert!(h.app.is_ready());
+    }
+
+    #[test]
+    fn split_uses_selected_groups_from_the_current_preview() {
+        let mut h = Harness::new();
+        h.app.excluded.insert("甲".into());
+        h.app.start_split();
+        h.process();
+        assert!(!h.app.splitting);
+        let dir = Path::new(&h.app.output);
+        assert!(!dir.join("A_甲.xlsx").exists());
+        let book = load_for_split(&dir.join("A_乙.xlsx")).unwrap();
+        let sheet = book.sheet(None).unwrap();
+        assert_eq!(sheet.max_row, 2);
+        assert_eq!(
+            book.cell_value(sheet, 2, 1).group_text().as_deref(),
+            Some("乙")
+        );
+    }
+
+    #[test]
+    fn changed_source_blocks_split_even_with_same_size_and_timestamp() {
+        let mut h = Harness::new();
+        let time = h.path.metadata().unwrap().modified().unwrap();
+        let mut bytes = fs::read(&h.path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&h.path, bytes).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&h.path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        h.app.start_split();
+        h.process();
+        assert!(!h.app.is_ready());
+        assert!(!h.app.splitting);
+        assert!(h.app.source_id.is_none());
+        assert!(h.app.status.contains("重新读取"));
+        assert!(!Path::new(&h.app.output).exists());
     }
 }

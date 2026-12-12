@@ -228,17 +228,17 @@ impl Mapper {
             if token.kind == Kind::Operand && token.subtype == Sub::Range {
                 token.value = self.reference(&token.value)?;
             }
-            if token.kind == Kind::Func
-                && token.subtype == Sub::Open
-                && matches!(
-                    token.value.to_ascii_uppercase().as_str(),
+            if token.kind == Kind::Func && token.subtype == Sub::Open {
+                let upper = token.value.to_ascii_uppercase();
+                let name = upper.trim_start_matches('@');
+                if matches!(
+                    name.strip_prefix("_XLFN.").unwrap_or(name),
                     "INDIRECT(" | "OFFSET("
-                )
-            {
-                return Err(Error::msg(
-                    "INDIRECT/OFFSET 动态引用无法可靠地随拆分调整，请先将公式转换为值。"
-                        .to_string(),
-                ));
+                ) {
+                    return Err(Error::msg(
+                        "INDIRECT/OFFSET 动态引用无法可靠地随拆分调整，请先将公式转换为值。",
+                    ));
+                }
             }
         }
         let body: String = tokens.iter().map(|token| token.value.as_str()).collect();
@@ -409,6 +409,14 @@ fn tokenize(formula: &str) -> std::result::Result<Vec<Token>, ()> {
                 let n = parse_error(&chars, offset, &mut items, &mut token)?;
                 offset += n;
             }
+            // Keep static ranges such as B2:B5 and $B:$D together for interval mapping.
+            // A function at either end needs a separate range operator, so B3:INDEX(
+            // exposes both the cell reference and the function to every token consumer.
+            ':' if token.is_empty() || starts_function(&chars[offset + 1..]) => {
+                save_token(&mut items, &mut token);
+                items.push(Token::new(":", Kind::OpIn, Sub::None));
+                offset += 1;
+            }
             ' ' | '\n' | '\r' | '\t' => {
                 let n = parse_whitespace(&chars, offset, &mut items);
                 offset += n;
@@ -437,6 +445,15 @@ fn tokenize(formula: &str) -> std::result::Result<Vec<Token>, ()> {
     }
     save_token(&mut items, &mut token);
     Ok(items)
+}
+
+fn starts_function(chars: &[char]) -> bool {
+    chars
+        .iter()
+        .copied()
+        .skip_while(char::is_ascii_whitespace)
+        .find(|&ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '@' | '\\'))
+        == Some('(')
 }
 
 fn is_token_ender(ch: char) -> bool {
@@ -846,6 +863,65 @@ mod tests {
         let mut mapper = Mapper::new(&[4], false, "Sheet", "Sheet");
         let err = mapper.formula("=INDIRECT(\"B4\")").unwrap_err();
         assert!(err.to_string().contains("动态引用"));
+    }
+
+    #[test]
+    fn function_range_endpoints_are_mapped_separately() {
+        let mut mapper = Mapper::new(&[1, 3, 4], false, "Sheet", "乙");
+        assert_eq!(
+            mapper.formula("=SUM(B3:INDEX(B:B,ROW()))").unwrap(),
+            "=SUM(B2:INDEX(B:B,ROW()))"
+        );
+        assert_eq!(
+            mapper
+                .formula("=SUM('Sheet'!$B$3: INDEX(B:B,ROW(B4)))")
+                .unwrap(),
+            "=SUM('乙'!$B$2: INDEX(B:B,ROW(B3)))"
+        );
+        assert_eq!(
+            mapper
+                .formula("=SUM(INDEX(B:B,ROW(B3)):B4)+SUM(B2:B4)")
+                .unwrap(),
+            "=SUM(INDEX(B:B,ROW(B2)):B3)+SUM(B2:B3)"
+        );
+        assert!(mapper.formula("=SUM(Other!B3:INDEX(B:B,ROW()))").is_err());
+        assert!(mapper.names.is_empty());
+
+        let mut columns = Mapper::new(&[1, 3, 4], true, "Sheet", "Sheet");
+        assert_eq!(
+            columns.formula("SUM(C2:INDEX(2:2,COLUMN(D2)))").unwrap(),
+            "SUM(B2:INDEX(2:2,COLUMN(C2)))"
+        );
+    }
+
+    #[test]
+    fn function_ranges_shift_in_shared_formulas_and_rules() {
+        let formula = "=SUM($B3:INDEX(B:B,ROW(B3)))";
+        assert_eq!(
+            translate_formula(formula, "C3", "D5").unwrap(),
+            "=SUM($B5:INDEX(C:C,ROW(C5)))"
+        );
+        let mut mapper = Mapper::new(&[1, 5], false, "Sheet", "Sheet");
+        assert_eq!(
+            mapper.map_rule_formula(formula, "C3", "C5").unwrap(),
+            "=SUM($B2:INDEX(B:B,ROW(B2)))"
+        );
+    }
+
+    #[test]
+    fn dynamic_functions_cannot_hide_in_range_endpoints() {
+        let mut mapper = Mapper::new(&[1, 3], false, "Sheet", "Sheet");
+        for formula in [
+            "=SUM(B3:OFFSET(B3,0,0))",
+            "=SUM(B3:indirect(\"B3\"))",
+            "=SUM(B3: _xlfn.OFFSET(B3,0,0))",
+            "=SUM(INDEX(B:B,1):INDIRECT(\"B3\"))",
+        ] {
+            let err = mapper.formula(formula).unwrap_err();
+            assert!(err.to_string().contains("动态引用"), "{formula}: {err}");
+        }
+        let literal = r#"="B3:OFFSET(B3,0,0)""#;
+        assert_eq!(mapper.formula(literal).unwrap(), literal);
     }
 
     #[test]

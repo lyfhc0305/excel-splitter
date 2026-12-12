@@ -305,14 +305,49 @@ pub fn local_name(tag: &str) -> &str {
     tag.rsplit([':', '}']).next().unwrap_or(tag)
 }
 
+const SPREADSHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+/// Rewritten sheets use the default SpreadsheetML namespace, including the
+/// formula and CF tags we look up by name. Strip only real SpreadsheetML
+/// element prefixes, never text, attributes, or names in extension namespaces.
+pub fn unprefix_sheet(xml: &str, root: roxmltree::Node) -> Option<String> {
+    let mut prefixes = Vec::new();
+    for node in root
+        .descendants()
+        .filter(|n| n.tag_name().namespace() == Some(SPREADSHEET_NS))
+    {
+        let range = node.range();
+        let raw = &xml[range.clone()];
+        let qname = raw[1..].split([' ', '/', '>', '\t', '\r', '\n']).next()?;
+        let Some((prefix, _)) = qname.split_once(':') else {
+            continue;
+        };
+        let start = range.start + 1;
+        prefixes.push(start..start + prefix.len() + 1);
+        if !raw.ends_with("/>") {
+            let end = range.start + raw.rfind("</")? + 2;
+            prefixes.push(end..end + prefix.len() + 1);
+        }
+    }
+    if prefixes.is_empty() {
+        return None;
+    }
+    prefixes.sort_unstable_by_key(|span| span.start);
+    let mut normalized = String::with_capacity(xml.len());
+    let mut offset = 0;
+    for span in prefixes {
+        normalized.push_str(&xml[offset..span.start]);
+        offset = span.end;
+    }
+    normalized.push_str(&xml[offset..]);
+    Some(normalized)
+}
+
 pub fn ensure_xmlns_r(open: &str) -> String {
     let mut tag = parse_start_tag(open);
-    if attr(&tag.attrs, "xmlns").is_none() {
-        tag.attrs.push((
-            "xmlns".to_string(),
-            "http://schemas.openxmlformats.org/spreadsheetml/2006/main".to_string(),
-        ));
-    }
+    tag.name = local_name(&tag.name).to_string();
+    tag.self_closing = false;
+    set_attr(&mut tag.attrs, "xmlns", SPREADSHEET_NS.to_string());
     if attr(&tag.attrs, "xmlns:r").is_none() {
         tag.attrs.push((
             "xmlns:r".to_string(),

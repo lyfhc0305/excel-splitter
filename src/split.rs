@@ -8,7 +8,7 @@ use crate::names::{plan_file_names, safe_file_name, unique_name, DEFAULT_NAME_TE
 use crate::xlsx::{build_combined_file, build_one_file_with_index, index_sheet, Book, Sheet};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -89,6 +89,7 @@ pub fn collect_sheet_groups(
         i64::from(trailing),
         by_columns,
     )?;
+    sheet.check_array_keys(leading + 1, max_size - trailing, key, by_columns)?;
     let mut entries = Vec::new();
     for index in (leading + 1)..=(max_size - trailing) {
         let (row, col) = if by_columns {
@@ -167,7 +168,7 @@ pub fn split_book(
     let mut reserved = reserved_names(&destination, &request.input)?;
     let total = groups.len() as u32;
     let staging = destination.join(format!(".split-{}", unique_suffix()));
-    fs::create_dir_all(&staging)?;
+    fs::create_dir(&staging)?;
     let _guard = DirGuard(staging.clone());
     let mut staged = Vec::new();
     let mut warnings = Vec::new();
@@ -240,7 +241,7 @@ pub fn split_book(
         step(&mut progress, cancel, total, total, None)?;
     }
 
-    let files = publish(&staged)?;
+    let files = publish(&staged, cancel)?;
     Ok(SplitOutput {
         files,
         warnings,
@@ -269,25 +270,41 @@ fn step(
     total: u32,
     name: Option<&str>,
 ) -> Result<()> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(Error::Cancelled);
-    }
+    check_cancelled(cancel)?;
     if let Some(callback) = progress.as_mut() {
         callback(done, total, name);
     }
     Ok(())
 }
 
-fn publish(staged: &[(PathBuf, PathBuf)]) -> Result<Vec<PathBuf>> {
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn publish(staged: &[(PathBuf, PathBuf)], cancel: Option<&AtomicBool>) -> Result<Vec<PathBuf>> {
     let mut created = Vec::new();
     let result = (|| -> Result<Vec<PathBuf>> {
+        let mut buffer = vec![0u8; 128 * 1024];
         for (temp, path) in staged {
+            check_cancelled(cancel)?;
+            let mut input = fs::File::open(temp)?;
             let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
             created.push(path.clone());
-            output.write_all(&fs::read(temp)?)?;
+            loop {
+                check_cancelled(cancel)?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count])?;
+            }
             output.flush()?;
             output.sync_all()?;
         }
+        check_cancelled(cancel)?;
         Ok(created.clone())
     })();
     if result.is_err() {
@@ -333,7 +350,7 @@ mod tests {
         let temp_b = temp_dir.join("b.xlsx");
         fs::write(&temp_a, b"aaa").unwrap();
         fs::write(&temp_b, b"bbb").unwrap();
-        let err = publish(&[(temp_a, first.clone()), (temp_b, blocking)]).unwrap_err();
+        let err = publish(&[(temp_a, first.clone()), (temp_b, blocking)], None).unwrap_err();
         assert!(!err.to_string().is_empty());
         assert!(!first.exists());
         assert_eq!(fs::read(&keep).unwrap(), b"original");
@@ -417,5 +434,24 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].2.as_deref(), Some("甲"));
         assert_eq!(seen[1].2.as_deref(), Some("乙"));
+
+        // The final callback announces publication. The cancel button is still live.
+        for single_workbook in [false, true] {
+            let req = SplitRequest {
+                single_workbook,
+                ..req.clone()
+            };
+            let cancel = AtomicBool::new(false);
+            let mut cb = |done: u32, total: u32, name: Option<&str>| {
+                if done == total && name.is_none() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            };
+            let err = split_book(&book, &req, Some(&mut cb), Some(&cancel))
+                .err()
+                .unwrap();
+            assert!(err.is_cancelled());
+            assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 0);
+        }
     }
 }
