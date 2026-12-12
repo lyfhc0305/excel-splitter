@@ -564,7 +564,8 @@ pub fn detect_header_rows(book: &Book, sheet: &Sheet) -> u32 {
         if next < scan_limit && row_is_strong_data(next + 1) {
             let cur_st = get(header_end);
             let data_st = get(next + 1);
-            let same_header_style = cur_st.dominant_style.is_some()
+            let same_header_style = cur_st.dominant_style.is_some_and(|style| style != 0)
+                && data_st.dominant_style.is_some()
                 && next_st.dominant_style == cur_st.dominant_style
                 && next_st.dominant_style != data_st.dominant_style;
             if next_st.is_unit_row || same_header_style {
@@ -629,9 +630,11 @@ fn analyze_row(book: &Book, sheet: &Sheet, row: u32, col_limit: u32) -> RowStats
             continue;
         }
         non_empty += 1;
-        if let Some(style) = sheet.cell_style(row, col) {
-            *style_counts.entry(style).or_insert(0) += 1;
-        }
+        // Unstyled cells participate in the vote, but the default style alone
+        // is not evidence that a row should be copied to every group.
+        *style_counts
+            .entry(sheet.cell_style(row, col).unwrap_or(0))
+            .or_insert(0) += 1;
 
         match val {
             ExcelValue::Number(v) => {
@@ -697,10 +700,13 @@ fn analyze_row(book: &Book, sheet: &Sheet, row: u32, col_limit: u32) -> RowStats
         }
     }
 
-    let dominant_style = style_counts
-        .into_iter()
-        .max_by_key(|&(_, count)| count)
-        .map(|(style, _)| style);
+    // A tie has no winner. HashMap iteration order must never decide which
+    // rows are treated as shared headers.
+    let dominant_style = style_counts.values().max().and_then(|max| {
+        let mut winners = style_counts.iter().filter(|(_, count)| *count == max);
+        let (&style, _) = winners.next()?;
+        winners.next().is_none().then_some(style)
+    });
 
     RowStats {
         non_empty,
@@ -799,14 +805,14 @@ fn is_unit_token(s: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::xlsx::load_bytes;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    fn build_minimal_xlsx(sheet_xml: &str) -> Book {
+    pub(crate) fn minimal_xlsx_bytes(sheet_xml: &str) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut buf);
@@ -838,7 +844,11 @@ mod tests {
             zip.write_all(sheet_xml.as_bytes()).unwrap();
             zip.finish().unwrap();
         }
-        load_bytes(&buf.into_inner()).unwrap()
+        buf.into_inner()
+    }
+
+    fn build_minimal_xlsx(sheet_xml: &str) -> Book {
+        load_bytes(&minimal_xlsx_bytes(sheet_xml)).unwrap()
     }
 
     #[test]
@@ -908,6 +918,26 @@ mod tests {
                 && m.col_end == 1
                 && m.text == "区划编码"
         }));
+    }
+
+    #[test]
+    fn tied_styles_do_not_turn_group_data_into_a_shared_header() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1"><c r="A1" s="1" t="str"><v>部门</v></c><c r="B1" s="1" t="str"><v>金额</v></c></row>
+            <row r="2"><c r="A2" s="1" t="str"><v>甲</v></c><c r="B2" s="2" t="str"><v>暂缺</v></c></row>
+            <row r="3"><c r="A3" t="str"><v>乙</v></c><c r="B3"><v>200</v></c></row>
+          </sheetData>
+        </worksheet>"#;
+        for data in [xml.to_owned(), xml.replace(r#" s="2""#, "")] {
+            let book = build_minimal_xlsx(&data);
+            let sheet = book.sheet(None).unwrap();
+            assert_eq!(analyze_row(&book, sheet, 2, 2).dominant_style, None);
+            let header = detect_header_rows(&book, sheet);
+            assert_eq!(header, 1);
+            let groups = collect_sheet_groups(&book, sheet, header, 1, 0, false).unwrap();
+            assert_eq!(groups.names(), ["甲", "乙"]);
+        }
     }
 
     #[test]

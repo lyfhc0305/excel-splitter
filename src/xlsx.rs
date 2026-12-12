@@ -1,7 +1,7 @@
 //! Read and write xlsx packages.
 //!
-//! Cells keep their original style indexes and the workbook keeps the original `styles.xml`,
-//! theme and the shared string entries used by the output, including their rich text.
+//! Cells keep their original style indexes. The output keeps the theme and the
+//! shared strings and custom number formats in use, including rich text.
 //! What changes is the sheet grid: kept rows or columns are renumbered and formulas,
 //! merges, print settings, filters, names and comments follow them.
 
@@ -17,6 +17,8 @@ use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+
+mod output_styles;
 
 const NS_REL_SHEET: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
@@ -87,6 +89,15 @@ struct ColSpan {
 struct FilterCol {
     col_id: u32,
     raw: String,
+    values: Option<FilterValues>,
+}
+
+#[derive(Clone, Debug)]
+struct FilterValues {
+    // Spans are relative to the original filterColumn XML, including any prefixes.
+    span: std::ops::Range<usize>,
+    entries: Vec<(String, std::ops::Range<usize>)>,
+    has_other_criteria: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +156,8 @@ pub struct Sheet {
     cols_raw: Option<String>,
     cols: Vec<ColSpan>,
     merges: Vec<(u32, u32, u32, u32)>,
+    // Only the first cell contains <f>. The other cells can contain stale cached values.
+    array_ranges: Vec<(u32, u32, u32, u32)>,
     merge_slave_anchor: HashMap<(u32, u32), (u32, u32)>,
     large_merges: Vec<(u32, u32, u32, u32)>,
     auto_filter: Option<AutoFilter>,
@@ -153,6 +166,8 @@ pub struct Sheet {
     hyperlinks: Vec<Hyperlink>,
     notes: Vec<Note>,
     authors: Vec<String>,
+    comments_open: String,
+    comment_list_open: String,
     vml: Option<String>,
     row_breaks: Option<PageBreaks>,
     col_breaks: Option<PageBreaks>,
@@ -246,6 +261,10 @@ impl Book {
             };
             return ExcelValue::Formula(shown);
         }
+        self.payload_value(cell)
+    }
+
+    fn payload_value(&self, cell: &Cell) -> ExcelValue {
         match &cell.payload {
             CellPayload::Empty => ExcelValue::Empty,
             CellPayload::Bool(value) => ExcelValue::Bool(*value),
@@ -319,6 +338,28 @@ impl Book {
 }
 
 impl Sheet {
+    pub(crate) fn check_array_keys(
+        &self,
+        start: u32,
+        end: u32,
+        key: u32,
+        by_columns: bool,
+    ) -> Result<()> {
+        for &(r1, c1, r2, c2) in &self.array_ranges {
+            let overlaps = if by_columns {
+                (r1..=r2).contains(&key) && c1 <= end && c2 >= start
+            } else {
+                (c1..=c2).contains(&key) && r1 <= end && r2 >= start
+            };
+            if overlaps {
+                return Err(Error::msg(
+                    "分组关键单元格在数组公式或数据表公式范围内，请先转换为值。",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn merges(&self) -> &[(u32, u32, u32, u32)] {
         &self.merges
     }
@@ -683,6 +724,14 @@ fn build_one(
     strings: &mut OutputStrings,
 ) -> Result<BuiltSheet> {
     let mut mapper = Mapper::new(included, by_columns, &sheet.name, title);
+    for &(r1, c1, r2, c2) in &sheet.array_ranges {
+        if map_bounds(r1, c1, r2, c2, &mapper).is_some() {
+            return Err(Error::msg(format!(
+                "保留区域涉及数组公式或数据表公式 {}，请先转换为值。",
+                format_range(r1, c1, r2, c2)
+            )));
+        }
+    }
     let mut placed: PlacedCells = BTreeMap::new();
     let mut ref_cells = Vec::new();
     for &axis in included {
@@ -736,7 +785,7 @@ fn build_one(
         sheet.cols_raw.clone()
     };
     let filter_xml = match &sheet.auto_filter {
-        Some(filter) => render_filter(filter, &mut mapper)?,
+        Some(filter) => render_filter(filter, &mapper, book, sheet, &placed)?,
         None => None,
     };
     let merges_xml = render_merges(&merge_refs);
@@ -934,7 +983,13 @@ fn map_sqref(sqref: &str, mapper: &Mapper) -> String {
     parts.join(" ")
 }
 
-fn render_filter(filter: &AutoFilter, mapper: &mut Mapper) -> Result<Option<String>> {
+fn render_filter(
+    filter: &AutoFilter,
+    mapper: &Mapper,
+    book: &Book,
+    sheet: &Sheet,
+    placed: &PlacedCells,
+) -> Result<Option<String>> {
     let refer = map_sqref(&filter.refer, mapper);
     if refer.is_empty() {
         return Ok(None);
@@ -963,7 +1018,35 @@ fn render_filter(filter: &AutoFilter, mapper: &mut Mapper) -> Result<Option<Stri
             }
         }
     } else {
-        columns.extend(filter.columns.iter().map(|column| column.raw.clone()));
+        let (first, left, last, _) =
+            range_bounds(&filter.refer).ok_or_else(|| Error::msg("无法识别筛选范围。"))?;
+        for column in &filter.columns {
+            let Some(values) = &column.values else {
+                columns.push(column.raw.clone());
+                continue;
+            };
+            let col = left
+                .checked_add(column.col_id)
+                .ok_or_else(|| Error::msg("无效的筛选列。"))?;
+            let mut present = BTreeSet::new();
+            for &row in &mapper.indices {
+                if row <= first || row > last {
+                    continue;
+                }
+                let Some((_, source)) = placed.get(&(mapper.mapping[&row], col)) else {
+                    continue;
+                };
+                if let Some(cell) = sheet.cells.get(source) {
+                    if let Some(text) = book.payload_value(cell).group_text() {
+                        present.insert(text.to_lowercase());
+                    }
+                    if let CellPayload::Number(raw) = &cell.payload {
+                        present.insert(raw.trim().to_lowercase());
+                    }
+                }
+            }
+            columns.push(values.retain_present(&column.raw, &present));
+        }
     }
     let mut xml = format!(
         "<autoFilter ref=\"{}\">",
@@ -1058,6 +1141,7 @@ fn render_merges(refs: &[String]) -> Option<String> {
 fn render_conditionals(blocks: &[CfBlock], mapper: &mut Mapper) -> Result<String> {
     let mut xml = String::new();
     for block in blocks {
+        let old_anchor = rule_origin(&block.sqref)?;
         for piece in block.sqref.split_whitespace() {
             let Some((r1, c1, r2, c2)) = range_bounds(piece) else {
                 continue;
@@ -1065,7 +1149,7 @@ fn render_conditionals(blocks: &[CfBlock], mapper: &mut Mapper) -> Result<String
             let Some((nr1, nc1, nr2, nc2)) = map_bounds(r1, c1, r2, c2, mapper) else {
                 continue;
             };
-            let (old_anchor, new_anchor) = anchors(mapper, r1, c1);
+            let new_anchor = first_retained_anchor(mapper, r1, c1);
             let sqref = format_range(nr1, nc1, nr2, nc2);
             xml.push_str(&format!("<conditionalFormatting sqref=\"{sqref}\">"));
             for rule in &block.rules {
@@ -1080,9 +1164,19 @@ fn render_conditionals(blocks: &[CfBlock], mapper: &mut Mapper) -> Result<String
     Ok(xml)
 }
 
-fn anchors(mapper: &Mapper, row: u32, col: u32) -> (String, String) {
-    let old = format!("{}{row}", column_letter(col));
-    let new = if mapper.by_columns {
+// A multi-area rule has one source formula relative to the first area, even
+// when that entire area is absent from this output.
+fn rule_origin(sqref: &str) -> Result<String> {
+    let (row, col, _, _) = sqref
+        .split_whitespace()
+        .next()
+        .and_then(range_bounds)
+        .ok_or_else(|| Error::msg(format!("无法解析条件格式或数据验证区域：{sqref}")))?;
+    Ok(format!("{}{row}", column_letter(col)))
+}
+
+fn first_retained_anchor(mapper: &Mapper, row: u32, col: u32) -> String {
+    if mapper.by_columns {
         let pos = bisect_left(&mapper.indices, col).min(mapper.indices.len().saturating_sub(1));
         let retained = mapper.indices.get(pos).copied().unwrap_or(col);
         format!("{}{row}", column_letter(retained))
@@ -1090,8 +1184,7 @@ fn anchors(mapper: &Mapper, row: u32, col: u32) -> (String, String) {
         let pos = bisect_left(&mapper.indices, row).min(mapper.indices.len().saturating_sub(1));
         let retained = mapper.indices.get(pos).copied().unwrap_or(row);
         format!("{}{retained}", column_letter(col))
-    };
-    (old, new)
+    }
 }
 
 fn rewrite_cfvo(
@@ -1128,6 +1221,7 @@ fn render_validations(raws: &[String], mapper: &mut Mapper) -> Result<Option<Str
     for raw in raws {
         let tag = parse_start_tag(&open_and_inner(raw).0);
         let sqref = attr(&tag.attrs, "sqref").unwrap_or("").to_string();
+        let old_anchor = rule_origin(&sqref)?;
         for piece in sqref.split_whitespace() {
             let Some((r1, c1, r2, c2)) = range_bounds(piece) else {
                 continue;
@@ -1135,7 +1229,7 @@ fn render_validations(raws: &[String], mapper: &mut Mapper) -> Result<Option<Str
             let Some((nr1, nc1, nr2, nc2)) = map_bounds(r1, c1, r2, c2, mapper) else {
                 continue;
             };
-            let (old_anchor, new_anchor) = anchors(mapper, r1, c1);
+            let new_anchor = first_retained_anchor(mapper, r1, c1);
             let mut element = map_element_text(raw, "formula1", |text| {
                 mapper.map_rule_formula(text, &old_anchor, &new_anchor)
             })?;
@@ -1246,17 +1340,22 @@ fn render_notes(sheet: &Sheet, placed: &PlacedCells) -> Result<(Option<String>, 
         return Ok((None, None));
     }
     let mut authors = String::from("<authors>");
-    for author in &sheet.authors {
-        authors.push_str(&format!("<author>{}</author>", escape_text(author)));
-    }
-    if sheet.authors.is_empty() {
-        authors.push_str("<author></author>");
-    }
-    authors.push_str("</authors>");
-    let mut list = String::from("<commentList>");
+    let mut author_ids = HashMap::new();
+    let mut list = sheet.comment_list_open.clone();
     for (note, row, col) in &kept {
         let (open, inner) = open_and_inner(&note.raw);
         let mut tag = parse_start_tag(&open);
+        let source_id = attr(&tag.attrs, "authorId")
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&id| id < sheet.authors.len())
+            .ok_or_else(|| Error::msg("批注作者索引无效，无法确认应保留的作者。"))?;
+        let next_id = author_ids.len();
+        let id = author_ids.entry(source_id).or_insert_with(|| {
+            let author = &sheet.authors[source_id];
+            authors.push_str(&format!("<author>{}</author>", escape_text(author)));
+            next_id
+        });
+        set_attr(&mut tag.attrs, "authorId", id.to_string());
         set_attr(
             &mut tag.attrs,
             "ref",
@@ -1265,11 +1364,13 @@ fn render_notes(sheet: &Sheet, placed: &PlacedCells) -> Result<(Option<String>, 
         tag.self_closing = false;
         list.push_str(&render_start_tag(&tag));
         list.push_str(&inner);
-        list.push_str("</comment>");
+        list.push_str(&format!("</{}>", tag.name));
     }
+    authors.push_str("</authors>");
     list.push_str("</commentList>");
+    let root = ensure_xmlns_r(&sheet.comments_open);
     let comments = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{authors}{list}</comments>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>{root}{authors}{list}</comments>"
     );
     let vml = sheet.vml.as_ref().map(|vml| rewrite_vml(vml, &kept));
     Ok((Some(comments), vml))
@@ -1775,7 +1876,6 @@ fn package(book: &Book, sheets: &[BuiltSheet], strings: &OutputStrings) -> Resul
         "[Content_Types].xml".into(),
         content_types(book, sheets, has_strings).into_bytes(),
     ));
-    files.push(("xl/styles.xml".into(), book.styles_xml.clone()));
     if let Some(xml) = shared_xml {
         files.push(("xl/sharedStrings.xml".into(), xml.into_bytes()));
     }
@@ -1828,6 +1928,24 @@ fn package(book: &Book, sheets: &[BuiltSheet], strings: &OutputStrings) -> Resul
     files.push((
         "_rels/.rels".into(),
         root_rels(book.core_xml.is_some()).into_bytes(),
+    ));
+    // Reject malformed parts (including unbound prefixes) before publishing.
+    // Reuse this parse to collect styles across all selected groups.
+    let mut styles = output_styles::StyleUsage::default();
+    for (name, data) in &files {
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| Error::msg(format!("输出部件 {name} 不是有效的 UTF-8 XML。")))?;
+            let doc = roxmltree::Document::parse(text)
+                .map_err(|err| Error::msg(format!("输出部件 {name} 的 XML 无效：{err}")))?;
+            if name.starts_with("xl/worksheets/sheet") {
+                styles.include_sheet(doc.root_element());
+            }
+        }
+    }
+    files.push((
+        "xl/styles.xml".into(),
+        styles.render(&to_text(&book.styles_xml)?)?,
     ));
     zip_store(&files)
 }
@@ -2315,6 +2433,13 @@ fn strip_page_setup_rid(raw: &str) -> String {
 
 fn parse_sheet(xml: &str, name: String, state: String, index: u32) -> Result<Sheet> {
     let doc = roxmltree::Document::parse(xml)?;
+    let normalized = crate::xmlutil::unprefix_sheet(xml, doc.root_element());
+    let (xml, doc) = if let Some(normalized) = normalized.as_deref() {
+        drop(doc);
+        (normalized, roxmltree::Document::parse(normalized)?)
+    } else {
+        (xml, doc)
+    };
     let root = doc.root_element();
     let root_open = {
         let slice = node_slice(xml, root);
@@ -2336,6 +2461,7 @@ fn parse_sheet(xml: &str, name: String, state: String, index: u32) -> Result<She
         cols_raw: None,
         cols: Vec::new(),
         merges: Vec::new(),
+        array_ranges: Vec::new(),
         merge_slave_anchor: HashMap::new(),
         large_merges: Vec::new(),
         auto_filter: None,
@@ -2344,6 +2470,8 @@ fn parse_sheet(xml: &str, name: String, state: String, index: u32) -> Result<She
         hyperlinks: Vec::new(),
         notes: Vec::new(),
         authors: Vec::new(),
+        comments_open: "<comments>".into(),
+        comment_list_open: "<commentList>".into(),
         vml: None,
         row_breaks: None,
         col_breaks: None,
@@ -2537,6 +2665,17 @@ fn parse_rows(sheet: &mut Sheet, node: Node, xml: &str) -> Result<()> {
             next_col = col + 1;
             let style = cell.attribute("s").and_then(|text| text.parse().ok());
             let (formula, payload) = parse_cell_parts(cell, cell.range().start + open.len())?;
+            if matches!(formula, Some(FormulaKind::Array)) {
+                let bounds = cell
+                    .children()
+                    .find(|n| n.has_tag_name("f"))
+                    .and_then(|n| n.attribute("ref"))
+                    .and_then(range_bounds);
+                // An invalid/missing range cannot be proven disjoint from the output.
+                sheet
+                    .array_ranges
+                    .push(bounds.unwrap_or((1, 1, 1_048_576, 16_384)));
+            }
             sheet.cells.insert(
                 (cell_row, col),
                 Cell {
@@ -2661,12 +2800,60 @@ fn expand_shared(sheet: &mut Sheet) {
     }
 }
 
+impl FilterValues {
+    fn parse(column: Node) -> Option<Self> {
+        let filters = column
+            .children()
+            .find(|node| node.has_tag_name("filters"))?;
+        let base = column.range().start;
+        let relative = |node: Node| node.range().start - base..node.range().end - base;
+        let mut has_other_criteria = matches!(filters.attribute("blank"), Some("1" | "true"));
+        let mut entries = Vec::new();
+        for child in filters.children().filter(Node::is_element) {
+            if child.has_tag_name("filter") {
+                let value = child.attribute("val").unwrap_or("").trim().to_lowercase();
+                entries.push((value, relative(child)));
+            } else {
+                has_other_criteria = true;
+            }
+        }
+        (!entries.is_empty()).then(|| Self {
+            span: relative(filters),
+            entries,
+            has_other_criteria,
+        })
+    }
+
+    fn retain_present(&self, raw: &str, present: &BTreeSet<String>) -> String {
+        let mut result = String::with_capacity(raw.len());
+        let mut start = 0;
+        let mut any = self.has_other_criteria;
+        for (value, range) in &self.entries {
+            if present.contains(value) {
+                any = true;
+            } else {
+                result.push_str(&raw[start..range.start]);
+                start = range.end;
+            }
+        }
+        if !any {
+            // A list with no matching values would hide every retained row.
+            result.clear();
+            result.push_str(&raw[..self.span.start]);
+            start = self.span.end;
+        }
+        result.push_str(&raw[start..]);
+        result
+    }
+}
+
 fn parse_auto_filter(node: Node, xml: &str) -> AutoFilter {
     let mut columns = Vec::new();
     let mut sort_xml = None;
     for child in node.children().filter(|child| child.is_element()) {
         match child.tag_name().name() {
             "filterColumn" => columns.push(FilterCol {
+                values: FilterValues::parse(child),
                 col_id: child
                     .attribute("colId")
                     .and_then(|text| text.parse().ok())
@@ -2877,6 +3064,18 @@ fn parse_comments(sheet: &mut Sheet, xml: &str) {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return;
     };
+    // Retained comments can use e.g. xr:uid inherited from either parent.
+    let root = doc.root_element();
+    sheet.comments_open = open_and_inner(node_slice(xml, root)).0;
+    if let Some(list) = root
+        .children()
+        .find(|node| node.has_tag_name("commentList"))
+    {
+        let mut tag = parse_start_tag(&open_and_inner(node_slice(xml, list)).0);
+        tag.name = "commentList".into();
+        tag.self_closing = false;
+        sheet.comment_list_open = render_start_tag(&tag);
+    }
     for author in doc
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "author")
@@ -3273,6 +3472,74 @@ mod tests {
     }
 
     #[test]
+    fn array_cache_is_rejected_only_where_the_range_intersects() {
+        let book = sample_book();
+        for kind in ["array", "dataTable"] {
+            let xml = format!(
+                r#"<worksheet><sheetData>
+                <row r="1"><c r="A1"><v>1</v></c></row>
+                <row r="2"><c r="B2"><f t="{kind}" ref="B2:C3">D2:E3</f><v>10</v></c></row>
+                <row r="3"><c r="C3"><v>99</v></c></row>
+                <row r="4"><c r="D4"><v>2</v></c></row>
+            </sheetData></worksheet>"#
+            );
+            let sheet = parse_sheet(&xml, "S".into(), "visible".into(), 0).unwrap();
+            for by_columns in [true, false] {
+                assert!(sheet.check_array_keys(3, 4, 3, by_columns).is_err());
+                assert!(sheet.check_array_keys(3, 4, 1, by_columns).is_ok());
+                let err =
+                    build_one_file(&book, &sheet, &[3], 1, 0, by_columns, "out.xlsx").unwrap_err();
+                assert!(err.to_string().contains("B2:C3"));
+                let (out, _) =
+                    build_one_file(&book, &sheet, &[4], 1, 0, by_columns, "out.xlsx").unwrap();
+                assert_valid_ooxml(&out);
+            }
+        }
+    }
+
+    #[test]
+    fn disconnected_rules_shift_from_first_area_in_both_directions() {
+        for (by_columns, refs, formula, mapped, expected) in [
+            (false, "C2 C4", "$B2&gt;0", "C3", "$B3&gt;0"),
+            (true, "B3 D3", "B$2&gt;0", "C3", "C$2&gt;0"),
+        ] {
+            for kept in [&[1, 2, 4][..], &[1, 3, 4][..]] {
+                let mut mapper = Mapper::new(kept, by_columns, "S", "S");
+                let cf = CfBlock {
+                    sqref: refs.into(),
+                    rules: vec![format!("<cfRule><formula>{formula}</formula></cfRule>")],
+                };
+                let rendered = render_conditionals(&[cf], &mut mapper).unwrap();
+                assert!(rendered.contains(&format!(
+                    r#"sqref="{mapped}"><cfRule><formula>{expected}</formula>"#
+                )));
+                let dv = format!(
+                    r#"<dataValidation sqref="{refs}"><formula1>{formula}</formula1><formula2>{formula}</formula2></dataValidation>"#
+                );
+                let rendered = render_validations(&[dv], &mut mapper).unwrap().unwrap();
+                assert!(rendered.contains(&format!(r#"sqref="{mapped}"><formula1>{expected}</formula1><formula2>{expected}</formula2>"#)));
+            }
+        }
+    }
+
+    #[test]
+    fn list_filters_remove_absent_items_without_dropping_other_criteria() {
+        for (extra, keep_list) in [("", false), (r#" blank="1""#, true)] {
+            let raw = format!(
+                r#"<filterColumn colId="2"><filters{extra}><filter val="甲"/><filter val="乙"/></filters></filterColumn>"#
+            );
+            let doc = roxmltree::Document::parse(&raw).unwrap();
+            let values = FilterValues::parse(doc.root_element()).unwrap();
+            let one = values.retain_present(&raw, &BTreeSet::from(["乙".into()]));
+            assert!(!one.contains('甲') && one.contains('乙'));
+            let none = values.retain_present(&raw, &BTreeSet::new());
+            assert!(!none.contains('甲') && !none.contains('乙'));
+            assert_eq!(none.contains("<filters"), keep_list);
+            roxmltree::Document::parse(&none).unwrap();
+        }
+    }
+
+    #[test]
     fn split_keeps_style_index_and_rewrites_formula() {
         let book = sample_book();
         let sheet = book.sheet(None).unwrap();
@@ -3588,5 +3855,76 @@ mod tests {
             out.cell_value(out_s, 1501, 3),
             ExcelValue::Formula(text) if text.contains("B1501")
         ));
+    }
+
+    #[test]
+    fn prefixed_spreadsheet_elements_round_trip_and_rewrite_formulas() {
+        let mut book = sample_book();
+        book.bits.root_open =
+            r#"<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
+                .into();
+        book.shared_strings = Some(parse_shared_strings(
+            r#"<x:sst xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:si><x:t>甲</x:t></x:si></x:sst>"#
+        ).unwrap());
+        let source = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:ext="urn:test">
+            <x:sheetData>
+                <x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>&lt;x:row&gt;</x:t></x:is></x:c></x:row>
+                <x:row r="3" ext:flag="x:row"><x:c r="A3" t="s"><x:v>0</x:v></x:c>
+                <x:c r="B3"><x:v>10</x:v></x:c><x:c r="C3"><x:f>B3*2</x:f></x:c></x:row>
+            </x:sheetData>
+            <x:conditionalFormatting sqref="B3"><x:cfRule type="expression" priority="1"><x:formula>B3&gt;0</x:formula></x:cfRule></x:conditionalFormatting>
+            <x:dataValidations count="1"><x:dataValidation type="custom" sqref="C3"><x:formula1>C3&gt;B3</x:formula1></x:dataValidation></x:dataValidations>
+        </x:worksheet>"#;
+        let sheet = parse_sheet(source, "Data".into(), "visible".into(), 0).unwrap();
+        let (bytes, _) = build_one_file(&book, &sheet, &[3], 1, 0, false, "A").unwrap();
+        assert_valid_ooxml(&bytes);
+        let parts = unzip(&bytes).unwrap();
+        let xml = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(xml.contains(r#"ext:flag="x:row""#));
+        assert!(xml.contains("<formula>B2&gt;0</formula>"));
+        assert!(xml.contains("<formula1>C2&gt;B2</formula1>"));
+        let out = load_bytes(&bytes).unwrap();
+        let s = out.sheet(None).unwrap();
+        assert_eq!(out.cell_value(s, 1, 1), ExcelValue::Text("<x:row>".into()));
+        assert_eq!(out.cell_value(s, 2, 1), ExcelValue::Text("甲".into()));
+        assert_eq!(out.cell_value(s, 2, 3), ExcelValue::Formula("=B2*2".into()));
+    }
+
+    #[test]
+    fn comments_keep_inherited_namespaces_and_only_referenced_authors() {
+        let mut book = sample_book();
+        let sheet = &mut book.sheets[0];
+        parse_comments(
+            sheet,
+            r#"<x:comments xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision">
+            <x:authors><x:author>Excluded</x:author><x:author>保留 &amp; 作者</x:author></x:authors>
+            <x:commentList xmlns:test="urn:test">
+                <x:comment ref="A3" authorId="0"><x:text><x:t>Secret</x:t></x:text></x:comment>
+                <x:comment ref="A4" authorId="1" xr:uid="{00000000-0001-0000-0000-000000000000}" test:flag="1"><x:text><x:t>Kept</x:t></x:text></x:comment>
+                <x:comment ref="B4" authorId="1"><x:text><x:t>Also kept</x:t></x:text></x:comment>
+            </x:commentList>
+        </x:comments>"#,
+        );
+        let (bytes, _) = build_one_file(&book, &book.sheets[0], &[4], 1, 0, false, "A").unwrap();
+        assert_valid_ooxml(&bytes);
+        let parts = unzip(&bytes).unwrap();
+        let raw = std::str::from_utf8(&parts["xl/comments/comment1.xml"]).unwrap();
+        assert!(!raw.contains("Excluded") && !raw.contains("Secret"));
+        assert!(raw.contains("xr:uid=") && raw.contains("test:flag="));
+        let out = load_bytes(&bytes).unwrap();
+        let result = out.sheet(None).unwrap();
+        assert_eq!(result.authors, ["保留 & 作者"]);
+        assert_eq!(result.notes.len(), 2);
+        assert!(result
+            .notes
+            .iter()
+            .all(|note| note.row == 2 && note.raw.contains(r#"authorId="0""#)));
+
+        // Never assign a missing author to the first person in the source file.
+        let bad_note = &mut book.sheets[0].notes[1];
+        bad_note.raw = bad_note.raw.replace(r#"authorId="1""#, "");
+        let err = build_one_file(&book, &book.sheets[0], &[4], 1, 0, false, "A").unwrap_err();
+        assert!(err.to_string().contains("批注作者索引"));
     }
 }

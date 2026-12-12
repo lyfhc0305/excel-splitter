@@ -27,6 +27,7 @@ jobs:
           python -m pip install openpyxl==3.1.5
           cargo build --locked
           python tests/parity_with_python.py
+          python tests/output_regressions.py
         env:
           EXCEL_SPLITTER: target/debug/excel-splitter
 
